@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.30] - 2026-12-16
+
+- Keep Antigravity streaming requests active while the verifier checks slow responses. Local SSE comments contain no model output.
+- Verify thought-only Gemini 4 Neon continuations in committed summary sessions. Each resumption must match the previous checkpoint and the full original request. The signed count and every segment can be checked with the encrypted archive. Deploy the v8 verifier before updating clients.
+
 ## [0.4.29] - 2026-12-16
 
 - Check a local encrypted archive with `noldor verify --summary-receipt … --audit-log … --audit-key …`. Noldor verifies the signed root and every request and response in memory. It reports the count without writing a plaintext transcript. Selective reveals and local archive checks use the same checks for tools, audio and ordered inputs. Existing receipt formats and verifier services are unchanged.

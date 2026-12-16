@@ -155,7 +155,7 @@ pub(super) fn matches_response(body: &[u8], answer: &str) -> bool {
 /// Check each archived response against its leaf before comparing answers.
 /// The caller has already authenticated this summary with the pinned verifier.
 pub(super) fn check_archive(
-    summary: &noldor::summary::SignedSummaryReceipt,
+    summary: &noldor::summary::VerifiedRevealSummary<'_>,
     paths: &(
         u64,
         std::path::PathBuf,
@@ -164,27 +164,27 @@ pub(super) fn check_archive(
     ),
     answers: &[String],
 ) -> Result<()> {
-    use noldor::summary::{read_verified_generation_bundle, verify_archive_merkle_root};
-    let p = &summary.payload;
+    use noldor::summary::read_verified_generation_bundle;
+    let p = summary.payload();
     ensure!(
         p.chain_verified
             && p.all_turns_completed_2xx
             && !p.had_session_abort_or_error
-            && p.turns_count == answers.len(),
+            && p.turns_count == answers.len() + p.gemini_continuations.unwrap_or_default(),
         "incomplete follow-up proof"
     );
     let (_, summary_path, archive_path, key_path) = paths;
     let files = read_verified_generation_bundle(summary_path, archive_path, key_path)?;
     let archive = files.decrypt_archive()?;
-    verify_archive_merkle_root(summary, &archive)?;
-    for (turn, answer) in archive.turns.iter().zip(answers) {
-        let body = Zeroizing::new(super::decode_leaf_body(&turn.response_body_zstd_b64));
+    let mut expected = answers.iter();
+    summary.verify_archive_with_outputs(&archive, |body| {
         ensure!(
-            hex::encode(noldor::tls13::sha384_bytes(&body)) == turn.leaf.response_body_sha384
-                && matches_response(&body, answer),
+            expected.next().is_some_and(|answer| matches_response(body, answer)),
             "answer differs from signed response"
         );
-    }
+        Ok(())
+    })?;
+    ensure!(expected.next().is_none(), "missing follow-up output");
     Ok(())
 }
 

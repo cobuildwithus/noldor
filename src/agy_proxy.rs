@@ -3239,6 +3239,7 @@ where
                     continue;
                 }
 
+                let timeouts = ResponseReadTimeouts::relay(&state, &head);
                 let forwarded_head = head.forwarded(body.len(), false, true);
                 drop(raw_head);
 
@@ -3249,6 +3250,7 @@ where
                     &body,
                     &method,
                     !client_wants_close,
+                    timeouts,
                     &mut tls_client,
                     shutdown_rx,
                 )
@@ -3721,6 +3723,7 @@ async fn forward_via_relay<C>(
     body: &[u8],
     method: &str,
     downstream_keep_alive_allowed: bool,
+    timeouts: ResponseReadTimeouts,
     tls_client: &mut C,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> std::result::Result<Option<StreamResponseOutcome>, StreamForwardError>
@@ -3775,11 +3778,7 @@ where
         tls_client,
         method,
         downstream_keep_alive_allowed,
-        // A committed generation is active even while the relay withholds it.
-        ResponseReadTimeouts {
-            first_byte: state.relay_response_timeout,
-            idle: state.route1_idle_read_timeout,
-        },
+        timeouts,
         state.route1_client_write_timeout,
         shutdown_rx,
         state.credential_recorder.as_ref(),
@@ -4785,9 +4784,17 @@ fn flush_interrupted_response_credentials(
     first_rec_err
 }
 
+// Antigravity cancels a silent stream after five minutes, even in print mode.
+// Open a local SSE stream only for a slow streaming RPC. Comments contain no
+// events or upstream bytes and never enter the attested transcript.
+const SSE_KEEPALIVE: Duration = Duration::from_secs(120);
+const SSE_COMMENT: &[u8] = b"3\r\n:\n\n\r\n";
+const SSE_OPEN: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\n\r\n3\r\n:\n\n\r\n";
+
 struct ResponseReadTimeouts {
     first_byte: Duration,
     idle: Duration,
+    sse_keepalive: bool,
 }
 
 impl ResponseReadTimeouts {
@@ -4795,8 +4802,51 @@ impl ResponseReadTimeouts {
         Self {
             first_byte: limit,
             idle: limit,
+            sse_keepalive: false,
         }
     }
+
+    fn relay(state: &ProxyState, request: &ProxyRequestHead<'_>) -> Self {
+        let sse = state.target_host == DEFAULT_AGY_UPSTREAM_HOST
+            && request.parsed.method == "POST"
+            && request.parsed.target == crate::gemini::STREAM
+            && request.host_matches(&state.target_host)
+            && !request.has_header("upgrade");
+        Self {
+            first_byte: state.relay_response_timeout,
+            idle: state.route1_idle_read_timeout,
+            sse_keepalive: sse,
+        }
+    }
+}
+
+// The relay validates HTTP framing before this check. Only a matching
+// uncompressed 200 stream may finish the chunked response opened locally.
+fn accepts_sse_body(tracker: &HttpResponseStreamTracker, filtered: &[u8]) -> bool {
+    if tracker.status_code() != Some(200) || !tracker.is_chunked() {
+        return false;
+    }
+    let mut sse = false;
+    for line in filtered.split(|&b| b == b'\n').skip(1) {
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        if name.eq_ignore_ascii_case(b"content-encoding") {
+            return false;
+        }
+        if name.eq_ignore_ascii_case(b"content-type") {
+            let media = line[colon + 1..]
+                .split(|&b| b == b';')
+                .next()
+                .unwrap_or_default();
+            if sse || !media.trim_ascii().eq_ignore_ascii_case(b"text/event-stream") {
+                return false;
+            }
+            sse = true;
+        }
+    }
+    sse
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4825,8 +4875,15 @@ where
     let mut final_connection_nominated: HashSet<String> = HashSet::new();
     let mut write_state = DownstreamWriteState::default();
 
-    let mut limit = timeouts.first_byte;
+    let started = Instant::now();
+    let mut sse_open = false;
     loop {
+        let first = tracker.total_wire_bytes() == 0;
+        let limit = if first {
+            timeouts.first_byte.saturating_sub(started.elapsed())
+        } else {
+            timeouts.idle
+        };
         let read_res = tokio::select! {
             biased;
             () = wait_for_shutdown(shutdown_rx) => {
@@ -4861,8 +4918,17 @@ where
                     }
                 }
             }
+            () = tokio::time::sleep(SSE_KEEPALIVE), if first && timeouts.sse_keepalive => {
+                let bytes = if sse_open { SSE_COMMENT } else { SSE_OPEN };
+                if !write_committed_body_bytes(
+                    client, bytes, &mut write_state, client_write_timeout, shutdown_rx,
+                ).await? {
+                    return Ok(None);
+                }
+                sse_open = true;
+                continue;
+            }
         };
-        limit = timeouts.idle;
 
         let n = match read_res {
             Ok(n) => n,
@@ -5009,6 +5075,11 @@ where
                                 downstream_keep_alive,
                                 false,
                             )?;
+                            if sse_open && is_final_block && !accepts_sse_body(&tracker, &filtered) {
+                                return Err(anyhow::Error::msg(ClientResponseWrite(
+                                    "incompatible relay response for the open event stream",
+                                )));
+                            }
                             Ok((filtered, nominated, next_abs, is_final_block))
                         })
                     };
@@ -5027,6 +5098,12 @@ where
                     };
                     if is_final_block {
                         final_connection_nominated = nominated;
+                    }
+                    if sse_open {
+                        // Capture and validate every relay head above. Only the
+                        // verified body and its terminating chunk remain to send.
+                        head_pos = next_abs;
+                        continue;
                     }
                     let mut write_started = false;
                     match write_downstream_response_bytes(
@@ -8747,6 +8824,134 @@ mod tests {
         direct_task.abort();
         proxy.shutdown();
         Ok(())
+    }
+
+    async fn delayed_sse(
+        chunks: &[(u64, &[u8])],
+        recorder: Option<&CredentialHeadRecorder>,
+    ) -> (
+        Vec<u8>,
+        Result<Option<StreamResponseOutcome>, StreamForwardError>,
+    ) {
+        let (mut producer, mut relay) = tokio::io::duplex(4096);
+        let mut client = Vec::new();
+        let (_tx, mut shutdown) = watch::channel(false);
+        let send = async move {
+            for &(seconds, bytes) in chunks {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                producer.write_all(bytes).await.unwrap();
+            }
+        };
+        let read = forward_http_response_streaming_with_keep_alive_and_credentials(
+            &mut relay,
+            &mut client,
+            "POST",
+            true,
+            ResponseReadTimeouts {
+                first_byte: Duration::from_secs(600),
+                idle: Duration::from_secs(180),
+                sse_keepalive: true,
+            },
+            Duration::from_secs(10),
+            &mut shutdown,
+            recorder,
+            None,
+        );
+        let (_, result) = tokio::join!(send, read);
+        (client, result)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_sse_keeps_only_local_comments_outside_the_verified_response() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let recorder: CredentialHeadRecorder = Arc::new(move |head, response| {
+            assert!(response);
+            log.lock().unwrap().push(head.to_vec());
+            Ok(())
+        });
+        let response = concat!(
+            "HTTP/1.1 103 Early Hints\r\nX-Hint: blue\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n",
+            "Transfer-Encoding: chunked\r\nConnection: x-hop\r\n\r\n",
+            "9\r\ndata: 8\n\n\r\n0\r\nX-Hop: skip\r\nX-End: ok\r\n\r\n"
+        );
+        let (wire, result) = delayed_sse(&[(385, response.as_bytes())], Some(&recorder)).await;
+        let outcome = result.unwrap().unwrap();
+        assert!(outcome.downstream_keep_alive);
+        assert_eq!(
+            wire,
+            [
+                SSE_OPEN,
+                SSE_COMMENT,
+                SSE_COMMENT,
+                b"9\r\ndata: 8\n\n\r\n0\r\nX-End: ok\r\n\r\n"
+            ]
+            .concat()
+        );
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert!(captured[0].starts_with(b"HTTP/1.1 103"));
+        assert!(captured[1].starts_with(b"HTTP/1.1 200"));
+        assert!(captured[2].windows(6).any(|part| part == b"X-Hop:"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_sse_never_finishes_an_incompatible_or_incomplete_stream() {
+        for head in [
+            "503 Unavailable\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked",
+            "200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked",
+            "200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 5",
+            "200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked",
+            "200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain",
+        ] {
+            let response = format!("HTTP/1.1 {head}\r\n\r\n0\r\n\r\n");
+            let (wire, result) = delayed_sse(&[(150, response.as_bytes())], None).await;
+            let err = result.unwrap_err();
+            assert!(err.blocks_gateway_error && err.wrote_any);
+            let delivery = CancellationToken::new();
+            err.record_delivery_failure(&delivery);
+            assert!(delivery.is_cancelled());
+            assert_eq!(wire, SSE_OPEN);
+        }
+        let (wire, result) = delayed_sse(&[(150, b"")], None).await;
+        assert!(result.unwrap_err().blocks_gateway_error);
+        assert_eq!(wire, SSE_OPEN);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_sse_preserves_first_byte_deadline_and_immediate_errors() {
+        let error =
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+        let (wire, result) = delayed_sse(&[(1, error)], None).await;
+        assert_eq!(wire, error);
+        assert!(result.is_ok());
+        let (wire, result) = delayed_sse(&[(700, error)], None).await;
+        let failure = result.unwrap_err();
+        assert!(failure.blocks_gateway_error);
+        assert!(failure.err.to_string().contains("timed out"));
+        assert_eq!(
+            wire,
+            [SSE_OPEN, SSE_COMMENT, SSE_COMMENT, SSE_COMMENT].concat()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_sse_stops_comments_at_the_first_relay_byte() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let body = b"9\r\ndata: 7\n\n\r\n0\r\n\r\n";
+        let (wire, result) = delayed_sse(
+            &[
+                (125, &head[..2]),
+                (130, &head[2..]),
+                (130, &body[..6]),
+                (130, &body[6..]),
+            ],
+            None,
+        )
+        .await;
+        assert!(result.unwrap().is_some());
+        assert_eq!(wire, [SSE_OPEN, body].concat());
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ pub mod artifact;
 pub mod audio_request;
 mod base64;
 pub mod cnsa2_circuits;
+mod gemini;
 pub mod http;
 pub mod http_sidecar;
 pub mod jwt_nullifier;

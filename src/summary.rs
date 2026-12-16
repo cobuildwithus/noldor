@@ -2287,9 +2287,13 @@ pub struct NoldorSummaryReceipt {
     /// Only for opted-in audio requests, including handoffs and text follow-ups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_request: Option<crate::audio_request::AudioRequest>,
-    /// Opt-in single-use prompt. Keep last for signing compatibility.
+    /// Opt-in single-use prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_inputs: Option<crate::audio_request::PromptInputs>,
+    /// Verified Gemini checkpoint resumptions, included in the physical leaf count.
+    /// Absent for ordinary sessions to preserve existing signed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_continuations: Option<usize>,
 }
 
 /// [`NoldorSummaryReceipt`] signed with BOTH `ML-DSA-87` (FIPS 204) AND `SLH-DSA-SHA2-256f`
@@ -2386,6 +2390,14 @@ impl SignedSummaryReceipt {
         let merkle_root_sha384 = decode_sha384_hex(&self.payload.transcript_merkle_root_sha384)
             .context("invalid transcript_merkle_root_sha384 in summary receipt")?;
 
+        if let Some(count) = self.payload.gemini_continuations
+            && (count == 0 || count >= self.payload.turns_count
+                || !matches!(self.payload.host.as_str(), "daily-cloudcode-pa.googleapis.com" | "cloudcode-pa.googleapis.com")
+                || self.payload.models_used != [crate::gemini::MODEL]
+                || !self.payload.commit_before_decrypt || self.payload.pure_single_user_turn)
+        {
+            bail!("invalid Gemini continuation evidence");
+        }
         let task = self.payload.task_id.as_deref();
         if let Some(inputs) = &self.payload.prompt_inputs {
             if !crate::audio_request::is_prompt(task) || self.payload.audio_request.is_some()
@@ -3745,10 +3757,25 @@ impl VerifiedRevealSummary<'_> {
         &self.verified
     }
 
+    pub fn payload(&self) -> &NoldorSummaryReceipt {
+        &self.summary.payload
+    }
+
     /// Verify every request and response without constructing a plaintext export.
     pub fn verify_archive(&self, archive: &LocalAuditArchive) -> Result<usize> {
+        self.verify_archive_with_outputs(archive, |_| Ok(()))
+    }
+
+    /// Check output bodies in order, skipping only authenticated checkpoints.
+    /// The result is the physical leaf count, including every intermediate segment.
+    pub fn verify_archive_with_outputs(
+        &self,
+        archive: &LocalAuditArchive,
+        mut check: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
         verify_archive_merkle_root(self.summary, archive)?;
         let mut total = 0;
+        let mut gemini = crate::gemini::Decode::default();
         for (pos, turn) in archive.turns.iter().enumerate() {
             verify_tool_digest(self.summary, &turn.leaf, pos)?;
             let request = turn.request_body(pos, &mut total)?;
@@ -3760,7 +3787,14 @@ impl VerifiedRevealSummary<'_> {
                 request,
                 &response,
                 &mut total,
+                Some(&mut gemini),
             )?;
+            if !gemini.pending() {
+                check(&response)?;
+            }
+        }
+        if gemini.pending() || gemini.count() != self.payload().gemini_continuations {
+            bail!("Gemini continuation evidence does not match the archive");
         }
         Ok(archive.turns.len())
     }
@@ -3896,9 +3930,12 @@ fn verify_turn_contents(
     request_bytes: Zeroizing<Vec<u8>>,
     response: &[u8],
     total: &mut usize,
+    gemini: Option<&mut crate::gemini::Decode>,
 ) -> Result<()> {
     let p = &summary.payload;
-    if p.tool_calls_seen != Some(false) && p.audio_request.is_none() && p.prompt_inputs.is_none() {
+    if p.tool_calls_seen != Some(false) && p.audio_request.is_none() && p.prompt_inputs.is_none()
+        && p.gemini_continuations.is_none()
+    {
         return Ok(());
     }
     // Leaves commit the wire bodies but carry no encoding or framing headers.
@@ -3918,6 +3955,12 @@ fn verify_turn_contents(
     // JSON parser diagnostics may include a private field name.
     let request = crate::policy::parse_json_value_no_duplicate_keys(&decoded)
         .map_err(|_| anyhow!("invalid request JSON for turn #{position}"))?;
+    // A selective Merkle proof need not include adjacent leaves. Replay
+    // the entire sequence only when checking the complete private archive.
+    if p.gemini_continuations.is_some() && let Some(decode) = gemini {
+        decode.replay(&p.host, &leaf.request_line, &request, response)
+            .map_err(|_| anyhow!("invalid Gemini segment at turn #{position}"))?;
+    }
     let answer_digest = || {
         let text = Zeroizing::new(crate::protocol::extract_assistant_text_from_response(
             response,
@@ -4072,6 +4115,7 @@ fn verify_turns_against_summary(
             Zeroizing::new(req_bytes),
             &resp_bytes,
             &mut total_decoded_body_bytes,
+            None,
         )?;
     }
 
@@ -14617,6 +14661,7 @@ pub(crate) mod tests {
             tool_calls_seen: None,
             audio_request: None,
             prompt_inputs: None,
+            gemini_continuations: None,
             tools_seen: Some(false),
             commit_before_decrypt: true,
             verifier_require_commit_before_decrypt: true,
@@ -14632,6 +14677,88 @@ pub(crate) mod tests {
             repo_commit_sha: None,
             tee_attestation: None,
         }
+    }
+
+    #[test]
+    fn gemini_checkpoint_replay_checks_each_leaf_and_only_yields_answers() -> Result<()> {
+        let keys = PqDualKeypair::generate()?;
+        let vk = keys.verifying_key();
+        let host = "daily-cloudcode-pa.googleapis.com";
+        let model = crate::gemini::MODEL;
+        let base = serde_json::json!({"model":model,"project":"fixture","request":{
+            "contents":[{"role":"user","parts":[{"text":"Name a shape."}]}],
+            "generationConfig":{"thinkingConfig":{"thinkingLevel":100}}
+        }});
+        let entry = |index, req: &serde_json::Value, cand: serde_json::Value| {
+            let data = serde_json::json!({"response":{"modelVersion":model,"candidates":[cand]}});
+            let wire = format!("data: {data}\n\n");
+            let mut turn =
+                make_turn_entry(index, &serde_json::to_vec(req).unwrap(), wire.as_bytes());
+            turn.leaf.request_line = format!("POST {} HTTP/1.1", crate::gemini::STREAM);
+            turn.leaf.canonical_model = model.into();
+            turn
+        };
+        let first = entry(
+            2,
+            &base,
+            serde_json::json!({"index":0,"content":{"role":"model",
+            "parts":[{"thought":true,"text":"deciding"}]},
+            "finishReason":"CONTINUATION","continuationToken":"apricot"}),
+        );
+        for (token, count, valid) in [
+            ("apricot", 1, true),
+            ("plum", 1, false),
+            ("apricot", 2, false),
+        ] {
+            let mut resumed = base.clone();
+            resumed["request"]["continuationToken"] = token.into();
+            let last = entry(
+                4,
+                &resumed,
+                serde_json::json!({"index":0,
+                "content":{"role":"model","parts":[{"text":"oval"}]},"finishReason":"STOP"}),
+            );
+            let turns = vec![first.clone(), last];
+            let root = compute_merkle_root_sha384(
+                &turns
+                    .iter()
+                    .map(|entry| compute_turn_leaf_sha384(&entry.leaf))
+                    .collect::<Vec<_>>(),
+            );
+            let mut payload = make_sample_summary(2, root, Some("Name a shape."), Some("oval"));
+            payload.host = host.into();
+            payload.models_used = vec![model.into()];
+            payload.gemini_continuations = Some(count);
+            payload.tool_calls_seen = Some(false);
+            let archive = LocalAuditArchive {
+                version: LOCAL_AUDIT_ARCHIVE_VERSION,
+                conn_id: payload.conn_id,
+                host: host.into(),
+                turns,
+            };
+            let signed = SignedSummaryReceipt::sign(payload, &keys)?;
+            if count == 2 {
+                assert!(signed.verify(Some(&vk)).is_err());
+                continue;
+            }
+            let verified = verify_summary_for_reveal(&signed, Some(&vk))?;
+            let mut answers = vec![];
+            let result = verified.verify_archive_with_outputs(&archive, |body| {
+                answers.push(crate::protocol::extract_assistant_text_from_response(body));
+                Ok(())
+            });
+            if valid {
+                assert_eq!(result?, 2);
+                assert_eq!(answers, ["oval"]);
+                let mut edited = signed.clone();
+                edited.payload.gemini_continuations = None;
+                assert!(edited.verify(Some(&vk)).is_err());
+            } else {
+                assert!(result.is_err());
+                assert!(answers.is_empty());
+            }
+        }
+        Ok(())
     }
 
     #[test]

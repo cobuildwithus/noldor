@@ -124,9 +124,10 @@ use crate::{
     },
 };
 
+/// Version 8 acknowledges Gemini checkpoints in deferred, committed sessions.
 /// Version 7 uses endpoint-based tool classification and typed audio templates.
 /// Version 6 clients compute different summary pins with the same wire layout.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 7;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 8;
 pub const MIN_DAEMON_PROTOCOL_VERSION: u32 = 6;
 
 /// Maximum upstream RFC 6455 keepalive `Ping` frames answered with `Pong` within a single
@@ -13131,6 +13132,15 @@ pub enum ReleasePolicy {
     DeferredSession,
 }
 
+impl ReleasePolicy {
+    fn gemini_segments(self, host: &str, target: &str, committed: bool) -> bool {
+        self == Self::DeferredSession
+            && committed
+            && is_google_cloudcode_host(host)
+            && target == crate::gemini::STREAM
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LinkOptions {
     release_policy: ReleasePolicy,
@@ -16823,6 +16833,7 @@ struct SessionSummaryAccumulator {
     initial_prompt_sha384: String,
     final_output_text: Option<String>,
     final_output_sha384: String,
+    gemini: crate::gemini::Decode,
     merkle_frontier: StreamingMerkleFrontier,
     any_tools_seen: bool,
     tool_calls_seen: Option<bool>,
@@ -16886,6 +16897,7 @@ impl SessionSummaryAccumulator {
             initial_prompt_sha384: empty_sha.clone(),
             final_output_text: None,
             final_output_sha384: empty_sha,
+            gemini: Default::default(),
             merkle_frontier: StreamingMerkleFrontier::new(),
             any_tools_seen: false,
             tool_calls_seen: Some(false),
@@ -17198,6 +17210,7 @@ impl SessionSummaryAccumulator {
             key_exchange_group: std::mem::take(&mut self.key_exchange_group),
             server_cert_leaf_sha384: std::mem::take(&mut self.server_cert_leaf_sha384),
             turns_count: self.turns_count,
+            gemini: std::mem::take(&mut self.gemini),
             models_used: std::mem::take(&mut self.models_used),
             min_reasoning_effort: if self.all_primary_requests_had_effort && self.turns_count > 0 {
                 self.min_reasoning_effort
@@ -17245,6 +17258,7 @@ impl SessionSummaryAccumulator {
 }
 
 struct FinalizedSummaryState {
+    gemini: crate::gemini::Decode,
     host: String,
     conn_id: u64,
     timestamp_start_utc: String,
@@ -20262,7 +20276,31 @@ async fn run_verifier_connection_with_timeouts(
                     }
                 }
 
-                let turn_chain_ok = if !is_primary || is_reconnect_continuation {
+                // A checkpoint extends the same decode on the same connection,
+                // task and RPC. Bind the entire request before forwarding it.
+                let gemini_segments = negotiated_protocol_version >= 8
+                    && is_eligible_generation
+                    && negotiated.release_policy.gemini_segments(
+                        &session.host, &validated.target, commit_before_decrypt,
+                    );
+                let resuming = is_primary && session.summary.gemini.pending();
+                let invalid_resume = resuming && (!gemini_segments
+                    || task_id != session.summary.task_id
+                    || session.summary.had_session_abort_or_error
+                    || !session.summary.chain_verified);
+                if invalid_resume || (gemini_segments
+                    && session.summary.gemini.check(parsed_req_val.as_ref().ok()).is_err())
+                {
+                    consecutive_noop_msgs += 1;
+                    session.mark_mid_session_pre_send_error(&mut link_last_primary_anchor);
+                    send_ctrl(&mut ctrl, &ServerMsg::Error {
+                        conn_id: Some(conn_id),
+                        message: pre_send_rejection("POLICY_REJECTED", "assistant_turn_mismatch"),
+                    }).await?;
+                    if consecutive_noop_msgs > MAX_CONSECUTIVE_NOOP_MSGS { break; }
+                    continue;
+                }
+                let turn_chain_ok = if !is_primary || is_reconnect_continuation || resuming {
                     true
                 } else if is_first_primary_turn {
                     parsed_req_val.as_ref().is_ok_and(|val| {
@@ -20343,6 +20381,7 @@ async fn run_verifier_connection_with_timeouts(
                     // opaque server-managed context such as Anthropic `container` / `thread_id`) BEFORE
                     // forwarding, even when retained raw bodies are present!
                     let anchor_check = (|| {
+                        if resuming { return Ok(()); }
                         if session.continuity_anchor_unavailable { return Err("assistant_turn_mismatch"); }
                         // A same-session full transcript was already checked against this
                         // exact anchor. Delta requests still require the stricter HTTP check.
@@ -20355,7 +20394,7 @@ async fn run_verifier_connection_with_timeouts(
                     })();
                     let extends_prev = if anchor_check.is_err() {
                         false
-                    } else if config.zero_retention
+                    } else if resuming || config.zero_retention
                         || session.last_primary_request_body.is_none()
                         || session.sticky_delta_mode
                         || session
@@ -22028,11 +22067,11 @@ async fn run_verifier_connection_with_timeouts(
                             parsed_req_val.as_ref().ok(),
                         )
                     });
-                let mut inspection = crate::policy::LiveResponseInspection::new(
+                let (mut inspection, checkpoint) = crate::policy::LiveResponseInspection::http(
                     req_policy_info.as_ref(),
                     &parsed_resp_body,
                     http_resp_framing,
-                    false,
+                    gemini_segments,
                 );
                 let has_model_conflict = parsed_resp.response_model_conflict
                     || inspection.has_model_conflict();
@@ -22078,6 +22117,18 @@ async fn run_verifier_connection_with_timeouts(
                     || has_model_conflict
                     || req_metadata_failed;
                 let raw_response_valid = !resp_has_error_or_incomplete;
+                if (resuming || checkpoint.is_some())
+                    && (!raw_response_valid || !resp_is_2xx || !turn_chain_ok
+                        || !session.summary.chain_verified
+                        || session.summary.gemini.record(parsed_req_val.as_ref().ok(), checkpoint).is_err())
+                {
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                    send_ctrl(&mut ctrl, &ServerMsg::Error {
+                        conn_id: Some(conn_id),
+                        message: response_policy_error(commit_before_decrypt, || "POLICY_REJECTED: invalid Gemini segment".into()),
+                    }).await?;
+                    continue;
+                }
 
                 let receipt_resp_body = ZeroizingCow(sanitized_receipt_body(
                     &session.host,
@@ -22105,7 +22156,7 @@ async fn run_verifier_connection_with_timeouts(
                         // [R12-Pr-M2] Never promote a response that failed raw response validation
                         // (`raw_response_valid == false`) or HTTP 2xx completion into the live
                         // same-connection continuity anchor even when `model_policy` is inactive!
-                        let anchor = if raw_response_valid && resp_is_2xx {
+                        let anchor = if raw_response_valid && resp_is_2xx && checkpoint.is_none() {
                             parsed_req_val.as_ref().ok().and_then(|val| {
                                 let inherited = if turn_chain_ok
                                     && session.summary.chain_verified
@@ -26371,6 +26422,13 @@ async fn run_verifier_connection_with_timeouts(
                 };
                 consecutive_noop_msgs = 0;
 
+                if fin.gemini.pending() {
+                    send_ctrl(&mut ctrl, &ServerMsg::Error {
+                        conn_id: Some(conn_id),
+                        message: "POLICY_REJECTED: incomplete Gemini decode".into(),
+                    }).await?;
+                    continue;
+                }
                 if fin.turns_count > MAX_SUMMARY_TURNS {
                     send_ctrl(
                         &mut ctrl,
@@ -26509,6 +26567,7 @@ async fn run_verifier_connection_with_timeouts(
                     tool_calls_seen: fin.tool_calls_seen,
                     audio_request: fin.audio_request.take(),
                     prompt_inputs: fin.prompt_inputs.take(),
+                    gemini_continuations: fin.gemini.count(),
                     tools_seen: Some(fin.any_tools_seen),
                     task_id: fin.task_id.take(),
                     account_nullifier_sha384: fin.account_nullifier_sha384.take(),
@@ -28579,6 +28638,7 @@ fn persist_audit_report(dir: &Path, rep: &ConnectionAuditReport) {
 
 #[derive(Clone)]
 struct SummaryPins {
+    gemini: crate::gemini::Decode,
     cert: String,
     suite: String,
     group: String,
@@ -28675,6 +28735,8 @@ impl SummaryPins {
             || Some(p.anti_body_tamper_ok) != self.audit_ok
             || p.initial_prompt_sha384 != self.initial
             || p.final_output_sha384 != self.output
+            || self.gemini.pending()
+            || p.gemini_continuations != self.gemini.count()
             || p.turns_count != self.frontier.len()
             || p.transcript_merkle_root_sha384 != self.frontier.root_hex()
         {
@@ -29139,6 +29201,7 @@ impl RelayDaemonInner {
                 is_closed: false,
                 warmup_anchor: None,
                 warmup_reserved_by: None,
+                gemini: Default::default(),
                 inherited_source: None,
             });
         if let Some(res) = inherited {
@@ -31647,9 +31710,6 @@ impl RelayDaemonInner {
             .ok();
             let local_req_metadata_failed =
                 local_is_eligible_generation && local_req_policy_info.is_none();
-            let local_expected_choice_count = local_req_policy_info
-                .as_ref()
-                .and_then(|i| i.expected_choice_count);
             let local_expected_family = local_req_policy_info
                 .as_ref()
                 .and_then(|i| i.expected_response_family)
@@ -31660,18 +31720,17 @@ impl RelayDaemonInner {
                         local_req_val.as_ref(),
                     )
                 });
-            let local_allow_cloudcode_numeric_thinking = local_req_policy_info
-                .as_ref()
-                .is_some_and(|i| i.allow_cloudcode_numeric_thinking_level);
-            let local_resp_policy_info =
-                extract_response_model_and_effort_for_request_with_family_and_cloudcode_numeric(
-                    &local_resp.body,
-                    local_http_resp_framing,
-                    local_expected_choice_count,
-                    false,
-                    local_expected_family,
-                    local_allow_cloudcode_numeric_thinking,
+            let gemini_segments = local_is_eligible_generation
+                && self.negotiated.release_policy.gemini_segments(
+                    &pooled_host, &split.target, p.commit_before_decrypt,
                 );
+            let (inspection, checkpoint) = crate::policy::LiveResponseInspection::http(
+                local_req_policy_info.as_ref(),
+                &local_resp.body,
+                local_http_resp_framing,
+                gemini_segments,
+            );
+            let local_resp_policy_info = inspection.into_info(local_expected_family);
             let local_has_model_conflict = local_resp.response_model_conflict
                 || local_resp_policy_info.model_conflict.is_some();
             let expected_raw_response_valid = !(local_resp_policy_info.has_error_or_incomplete
@@ -31938,6 +31997,17 @@ impl RelayDaemonInner {
                 local_resp_policy_info.has_error_or_incomplete,
                 WarmupInheritanceResolution::PreResolved(None),
             )?;
+            if local_is_eligible_generation {
+                let pins = self.summary_pins.get_mut(&p.conn_id).context("missing local turn pins")?;
+                if pins.gemini.pending() || checkpoint.is_some() {
+                    if !gemini_segments || !expected_raw_response_valid
+                        || !(200..300).contains(&p.response_status_code)
+                    {
+                        bail!("invalid Gemini segment");
+                    }
+                    pins.gemini.record(local_req_val.as_ref(), checkpoint)?;
+                }
+            }
             Ok(())
         })();
         if let Err(e) = verify_ground_truth {
@@ -39246,6 +39316,7 @@ data: {}
             is_closed: true,
             warmup_anchor: None,
             warmup_reserved_by: None,
+            gemini: Default::default(),
             inherited_source: None,
         };
         pins.verify(&receipt)?;
@@ -40381,20 +40452,205 @@ data: {}
         simulate_ws_upgrade_reply(sock, None).await
     }
 
-    async fn simulate_ws_tls_handshake(
+    // Helper: simulated TLS 1.3 HTTP upstream with custom per-turn responder
+    // `handler(turn_idx, raw_req_utf8) -> (status_line, extra_headers, body_bytes, keep_alive)`.
+    async fn serve_custom_tls13_http_upstream<F>(mut sock: TcpStream, mut handler: F) -> Result<()>
+    where
+        F: FnMut(usize, &str) -> (String, String, Vec<u8>, bool),
+    {
+        let native = simulate_tls_handshake(&mut sock).await?;
+        let mut c_seq = 0u64;
+        let mut s_seq = 0u64;
+        let mut turn_idx = 0usize;
+        let mut req_buf = Vec::new();
+        loop {
+            let Some(rec) = read_tls_record_opt(&mut sock).await? else {
+                return Ok(());
+            };
+            let (ty, pt) =
+                decrypt_tls13_record_256(&native.client_key_0, &native.client_iv_0, c_seq, &rec)?;
+            c_seq += 1;
+            if ty != CONTENT_APPLICATION_DATA {
+                continue;
+            }
+            req_buf.extend_from_slice(&pt);
+            let Some((mut header, body)) = try_consume_http_request(&mut req_buf)? else {
+                continue;
+            };
+            header.extend_from_slice(&body);
+            let raw_req = String::from_utf8_lossy(&header);
+            let (status_line, extra_hdrs, body, keep_alive) = handler(turn_idx, &raw_req);
+            turn_idx += 1;
+            let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+            let media = if body.starts_with(b"data: ") {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            let mut resp = format!(
+                "{status_line}\r\n\
+                 Content-Type: {media}\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: {conn_hdr}\r\n\
+                 {extra_hdrs}\r\n",
+                body.len()
+            )
+            .into_bytes();
+            resp.extend_from_slice(&body);
+            for chunk in resp.chunks(MAX_TLS_PLAINTEXT) {
+                let srec = encrypt_tls13_record_256(
+                    &native.server_key_0,
+                    &native.server_iv_0,
+                    s_seq,
+                    CONTENT_APPLICATION_DATA,
+                    chunk,
+                )?;
+                s_seq += 1;
+                sock.write_all(&srec.to_wire()).await?;
+            }
+            sock.flush().await?;
+            if !keep_alive {
+                return Ok(());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_checkpoint_requires_a_bound_final_reply_before_signing() -> Result<()> {
+        use crate::gemini::{MODEL, STREAM};
+        use crate::policy::PolicyPreset;
+
+        const HOST: &str = "daily-cloudcode-pa.googleapis.com";
+        let keys = Arc::new(PqDualKeypair::generate()?);
+        let vk = keys.verifying_key();
+        for resume in [None, Some("other"), Some("changed"), Some("loop")] {
+            let provider = TcpListener::bind("127.0.0.1:0").await?;
+            let upstream = provider.local_addr()?;
+            let server = TcpListener::bind("127.0.0.1:0").await?;
+            let verifier = server.local_addr()?;
+            let kp = keys.clone();
+            let verify = tokio::spawn(async move {
+                let (sock, _) = server.accept().await?;
+                let mut cfg = VerifierConfig::production(false)
+                    .with_enforce_unique_task_nullifier(true)
+                    .with_nullifier_store(Arc::new(TaskNullifierRegistry::new_in_memory()))
+                    .with_require_commit_before_decrypt(true)
+                    .with_model_policy(Some(PolicyPreset::FrontierHigh.to_policy()))
+                    .with_zero_retention(true);
+                cfg.allow_local_sim_no_webpki = true;
+                run_verifier_connection(sock, kp, cfg).await
+            });
+            let serve = tokio::spawn(async move {
+                let (sock, _) = provider.accept().await?;
+                serve_custom_tls13_http_upstream(sock, |_, wire| {
+                    let body = if wire.contains(":loadCodeAssist") {
+                        serde_json::json!({"cloudaicompanionProject":"fixture-zone"}).to_string()
+                    } else {
+                        let candidate = if wire.contains("continuationToken") {
+                            assert_eq!(resume, Some("loop"));
+                            serde_json::json!({"index":0, "finishReason":"STOP",
+                                "content":{"role":"model","parts":[{"text":"nine"}]}})
+                        } else {
+                            serde_json::json!({"index":0, "finishReason":"CONTINUATION",
+                                "content":{"role":"model","parts":[{"thought":true,"text":"calculating"}]},
+                                "continuationToken":"loop"})
+                        };
+                        let frame = serde_json::json!({"response":{"modelVersion":MODEL,"candidates":[candidate]}});
+                        format!("data: {frame}\n\n")
+                    };
+                    ("HTTP/1.1 200 OK".into(), String::new(), body.into_bytes(), true)
+                }).await
+            });
+            let mut cfg = RelayConfig::production(
+                verifier,
+                Some(vk.clone()),
+                HOST.into(),
+                443,
+                true,
+                false,
+                true,
+            )
+            .with_task_id(Some("area-check".into()))
+            .with_commit_before_decrypt(true)
+            .with_summary_only(true);
+            cfg.release_policy = ReleasePolicy::DeferredSession;
+            cfg.upstream_dial_override = Some(upstream);
+            cfg.skip_webpki_for_sim = true;
+            let daemon = RelayDaemon::connect(cfg).await?;
+            let request = |target: &str, value: &Value| {
+                let bytes = serde_json::to_vec(value)?;
+                let head = format!(
+                    "POST {target} HTTP/1.1\r\nHost: {HOST}\r\n\
+                    Authorization: Bearer fixture-key-only\r\nContent-Type: application/json\r\n\
+                    Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    bytes.len()
+                );
+                parse_and_split_http_request(head.as_bytes(), bytes, HOST)
+            };
+            let mut sink = Vec::new();
+            let setup = request("/v1internal:loadCodeAssist", &serde_json::json!({}))?;
+            daemon.execute_turn(&setup, &mut sink).await?;
+            let mut body = serde_json::json!({"model":MODEL,"project":"fixture-zone","request":{
+                "contents":[{"role":"user","parts":[{"text":"Square three."}]}],
+                "generationConfig":{"thinkingConfig":{"thinkingLevel":100}}
+            }});
+            let first = daemon
+                .execute_turn(&request(STREAM, &body)?, &mut sink)
+                .await?;
+            let conn = first.payload().conn_id;
+            assert!(first.deferred_ack().is_some());
+            if let Some(token) = resume {
+                // A setup refresh can run between segments on the same connection.
+                daemon.execute_turn(&setup, &mut sink).await?;
+                if token == "changed" {
+                    body["request"]["contents"][0]["parts"][0]["text"] = "Square four.".into();
+                    body["request"]["continuationToken"] = "loop".into();
+                } else {
+                    body["request"]["continuationToken"] = token.into();
+                }
+                let second = daemon
+                    .execute_turn(&request(STREAM, &body)?, &mut sink)
+                    .await;
+                if token == "loop" {
+                    assert_eq!(second?.payload().conn_id, conn);
+                } else {
+                    assert!(second.is_err());
+                }
+            }
+            let signed = daemon.finalize_connection_summary(conn, false, None).await;
+            if resume == Some("loop") {
+                let signed = signed?;
+                signed.verify(Some(&vk))?;
+                let p = signed.payload;
+                assert_eq!(p.turns_count, 2);
+                assert_eq!(p.gemini_continuations, Some(1));
+                assert_eq!(p.final_output_text.as_deref(), Some("nine"));
+                assert_eq!(p.tool_calls_seen, Some(false));
+                assert!(p.chain_verified && p.all_turns_completed_2xx && p.anti_body_tamper_ok);
+            } else {
+                assert!(signed.is_err());
+            }
+            daemon.shutdown_and_audit(None).await?;
+            serve.await??;
+            verify.await??;
+        }
+        Ok(())
+    }
+
+    async fn simulate_tls_handshake(
         sock: &mut TcpStream,
     ) -> Result<crate::tls13::NativeAppSecrets384> {
         sock.set_nodelay(true)?;
         let ch_rec = read_tls_record_opt(sock)
             .await?
-            .ok_or_else(|| anyhow!("sim ws upstream: EOF before ClientHello"))?;
+            .ok_or_else(|| anyhow!("sim upstream: EOF before ClientHello"))?;
         if ch_rec.typ != CONTENT_HANDSHAKE {
-            bail!("sim ws upstream: expected ClientHello handshake record");
+            bail!("sim upstream: expected ClientHello handshake record");
         }
         let ch_hs = ch_rec.payload;
         let (session_id, cipher_suite, pq_client_share) = parse_client_hello_for_sim(&ch_hs)?;
         if cipher_suite != CIPHER_TLS_AES_256_GCM_SHA384 {
-            bail!("sim ws upstream: expected TLS_AES_256_GCM_SHA384");
+            bail!("sim upstream: expected TLS_AES_256_GCM_SHA384");
         }
 
         let (server_pq_share, z64) = encapsulate_x25519_mlkem768_for_test(&pq_client_share)?;
@@ -40457,7 +40713,7 @@ data: {}
         // Verify ClientFinished (skipping middlebox CCS).
         let cf_rec = loop {
             let Some(rec) = read_tls_record_opt(sock).await? else {
-                bail!("EOF before simulated WS upgrade");
+                bail!("EOF before simulated client Finished");
             };
             if rec.typ == CONTENT_CHANGE_CIPHER_SPEC {
                 continue;
@@ -40467,7 +40723,7 @@ data: {}
         let (c_hs_k, c_hs_iv) = derive_key_iv_256(&c_hs);
         let (ty, pt) = decrypt_tls13_record_256(&c_hs_k, &c_hs_iv, 0, &cf_rec)?;
         if ty != CONTENT_HANDSHAKE || pt.len() != 52 || pt[0] != HS_FINISHED {
-            bail!("sim ws upstream: invalid ClientFinished");
+            bail!("sim upstream: invalid ClientFinished");
         }
         Ok(native)
     }
@@ -40478,7 +40734,7 @@ data: {}
     ) -> Result<(ClientKeyMaterial, ClientKeyMaterial, u64, u64)> {
         use crate::ws::compute_ws_accept_key;
 
-        let native = simulate_ws_tls_handshake(sock).await?;
+        let native = simulate_tls_handshake(sock).await?;
         let client_key_mat = ClientKeyMaterial::Aes256 {
             key: native.client_key_0,
             iv: native.client_iv_0,
@@ -40796,7 +41052,7 @@ data: {}
                     if case == "guard" && attempt == 2 {
                         // No post-handshake ticket here. Racing the client's close
                         // with a write can reset the socket before we observe EOF.
-                        simulate_ws_tls_handshake(&mut socket).await?;
+                        simulate_tls_handshake(&mut socket).await?;
                         assert_eq!(socket.read(&mut [0u8; 1]).await?, 0, "upgrade after refusal");
                         break;
                     }
@@ -53607,158 +53863,6 @@ data: {}
         let keypair = Arc::new(PqDualKeypair::generate()?);
         let vk = keypair.verifying_key();
 
-        // Helper: simulated TLS 1.3 HTTP upstream with custom per-turn responder
-        // `handler(turn_idx, raw_req_utf8) -> (status_line, extra_headers, body_bytes, keep_alive)`.
-        async fn serve_custom_tls13_http_upstream<F>(
-            mut sock: TcpStream,
-            mut handler: F,
-        ) -> Result<()>
-        where
-            F: FnMut(usize, &str) -> (String, String, Vec<u8>, bool),
-        {
-            sock.set_nodelay(true)?;
-            let ch_rec = read_tls_record_opt(&mut sock)
-                .await?
-                .ok_or_else(|| anyhow!("custom http sim: EOF before ClientHello"))?;
-            let ch_hs = ch_rec.payload;
-            let (session_id, cipher_suite, pq_client_share) = parse_client_hello_for_sim(&ch_hs)?;
-            let (server_pq_share, z64) = encapsulate_x25519_mlkem768_for_test(&pq_client_share)?;
-            let mut server_random = [0u8; 32];
-            fill_os_random(&mut server_random)?;
-
-            let sh_hs = build_sim_server_hello(
-                &server_random,
-                &session_id,
-                cipher_suite,
-                GROUP_X25519_MLKEM768,
-                &server_pq_share,
-            );
-            let sh_rec = RawRecord {
-                typ: CONTENT_HANDSHAKE,
-                version: [0x03, 0x03],
-                payload: sh_hs.clone(),
-            };
-            let ccs = RawRecord {
-                typ: CONTENT_CHANGE_CIPHER_SPEC,
-                version: [0x03, 0x03],
-                payload: vec![0x01],
-            };
-            let ee_msg = build_sim_encrypted_extensions_http11();
-
-            let mut ch_sh = Vec::with_capacity(ch_hs.len() + sh_hs.len());
-            ch_sh.extend_from_slice(&ch_hs);
-            ch_sh.extend_from_slice(&sh_hs);
-            let h_ch_sh = sha384_bytes(&ch_sh);
-            let (_, c_hs, s_hs) = derive_handshake_secrets_384(&z64, &h_ch_sh);
-            let (s_hs_k, s_hs_iv) = derive_key_iv_256(&s_hs);
-
-            let mut tr_ee = ch_sh.clone();
-            tr_ee.extend_from_slice(&ee_msg);
-            let th_ee = sha384_bytes(&tr_ee);
-            let sf_key: [u8; 48] = hkdf_expand_label_384(&s_hs, b"finished", b"", 48)
-                .try_into()
-                .unwrap();
-            let sf_vd = hmac_sha384_native(&sf_key, &th_ee);
-            let mut sf_msg = Vec::with_capacity(52);
-            sf_msg.push(HS_FINISHED);
-            sf_msg.extend_from_slice(&[0, 0, 48]);
-            sf_msg.extend_from_slice(&sf_vd);
-
-            let rec_ee = encrypt_tls13_record_256(&s_hs_k, &s_hs_iv, 0, CONTENT_HANDSHAKE, &ee_msg)?;
-            let rec_sf = encrypt_tls13_record_256(&s_hs_k, &s_hs_iv, 1, CONTENT_HANDSHAKE, &sf_msg)?;
-            let mut hs_out = Vec::new();
-            hs_out.extend_from_slice(&sh_rec.to_wire());
-            hs_out.extend_from_slice(&ccs.to_wire());
-            hs_out.extend_from_slice(&rec_ee.to_wire());
-            hs_out.extend_from_slice(&rec_sf.to_wire());
-            sock.write_all(&hs_out).await?;
-            sock.flush().await?;
-
-            tr_ee.extend_from_slice(&sf_msg);
-            let h_ch_sf = sha384_bytes(&tr_ee);
-            let native = derive_all_native_secrets_384(&z64, &h_ch_sh, &h_ch_sf);
-
-            // Drain ClientFinished.
-            loop {
-                let Some(rec) = read_tls_record_opt(&mut sock).await? else {
-                    return Ok(());
-                };
-                if rec.typ == CONTENT_CHANGE_CIPHER_SPEC {
-                    continue;
-                }
-                let (c_hs_k, c_hs_iv) = derive_key_iv_256(&c_hs);
-                let _ = decrypt_tls13_record_256(&c_hs_k, &c_hs_iv, 0, &rec)?;
-                break;
-            }
-
-            let mut c_seq = 0u64;
-            let mut s_seq = 0u64;
-            let mut turn_idx = 0usize;
-            let mut req_buf = Vec::new();
-            loop {
-                let Some(rec) = read_tls_record_opt(&mut sock).await? else {
-                    return Ok(());
-                };
-                let (ty, pt) =
-                    decrypt_tls13_record_256(&native.client_key_0, &native.client_iv_0, c_seq, &rec)?;
-                c_seq += 1;
-                if ty != CONTENT_APPLICATION_DATA {
-                    continue;
-                }
-                req_buf.extend_from_slice(&pt);
-                let Some(hdr_end) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                    continue;
-                };
-                let head_str = std::str::from_utf8(&req_buf[..hdr_end]).unwrap_or("");
-                let content_len: usize = head_str
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            v.trim().parse().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0);
-                let total_need = hdr_end + 4 + content_len;
-                if req_buf.len() < total_need {
-                    continue;
-                }
-                let raw_req = String::from_utf8_lossy(&req_buf[..total_need]).into_owned();
-                req_buf.drain(..total_need);
-
-                let (status_line, extra_hdrs, body, keep_alive) = handler(turn_idx, &raw_req);
-                turn_idx += 1;
-                let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
-                let mut resp = format!(
-                    "{status_line}\r\n\
-                     Content-Type: application/json\r\n\
-                     Content-Length: {}\r\n\
-                     Connection: {conn_hdr}\r\n\
-                     {extra_hdrs}\r\n",
-                    body.len()
-                )
-                .into_bytes();
-                resp.extend_from_slice(&body);
-                for chunk in resp.chunks(MAX_TLS_PLAINTEXT) {
-                    let srec = encrypt_tls13_record_256(
-                        &native.server_key_0,
-                        &native.server_iv_0,
-                        s_seq,
-                        CONTENT_APPLICATION_DATA,
-                        chunk,
-                    )?;
-                    s_seq += 1;
-                    sock.write_all(&srec.to_wire()).await?;
-                }
-                sock.flush().await?;
-                if !keep_alive {
-                    return Ok(());
-                }
-            }
-        }
-
         // --------------------------------------------------------------------
         // 1. [A2-H1] > 2,048 tool calls on Turn 2 evicts Turn 1's LinkAnchorCache
         //    entry so Conn #2 CANNOT reconnect against stale Turn 1 anchor!
@@ -57174,6 +57278,7 @@ data: {}
                             pure_single_user_turn: true,
                             audio_request: None,
                             prompt_inputs: None,
+                            gemini_continuations: None,
                             all_turns_completed_2xx: true,
                             had_session_abort_or_error: false,
                             chain_verified: true,
@@ -57664,8 +57769,8 @@ data: {}
             );
         }
 
-        // The v7 handshake keeps v6 field layout and selects new summary semantics.
-        assert_eq!(DAEMON_PROTOCOL_VERSION, 7);
+        // Keep the wire layout and select summary semantics at the handshake.
+        assert_eq!(DAEMON_PROTOCOL_VERSION, 8);
         assert_eq!(MIN_DAEMON_PROTOCOL_VERSION, 6);
 
         // 9. [R7-N-M8] `build_turn_leaf_record` aligns request_line cap to shared 16 KiB
@@ -66737,6 +66842,7 @@ Content-Length: 2\r\n\r\n";
                 is_closed: true,
                 warmup_anchor: None,
                 warmup_reserved_by: None,
+                gemini: Default::default(),
                 inherited_source: None,
             };
             pins.verify(&receipt)?;
@@ -68779,6 +68885,7 @@ Content-Length: 2\r\n\r\n";
                             is_closed: false, // LIVE open warm-up!
                             warmup_anchor: None,
                             warmup_reserved_by: None,
+                            gemini: Default::default(),
                             inherited_source: None,
                         },
                     );
@@ -68828,6 +68935,7 @@ Content-Length: 2\r\n\r\n";
                                 is_closed: true,
                                 warmup_anchor: None,
                                 warmup_reserved_by: None,
+                                gemini: Default::default(),
                                 inherited_source: None,
                             },
                         );
@@ -69082,6 +69190,7 @@ Content-Length: 2\r\n\r\n";
                 is_closed: true,
                 warmup_anchor: None,
                 warmup_reserved_by: None,
+                gemini: Default::default(),
                 inherited_source: None,
             };
             pins.verify(&receipt)?;
@@ -70739,6 +70848,7 @@ Content-Length: 2\r\n\r\n";
                         is_closed: true,
                         warmup_anchor: None,
                         warmup_reserved_by: None,
+                        gemini: Default::default(),
                         inherited_source: None,
                     },
                 );
