@@ -10504,7 +10504,7 @@ pub(crate) fn observed_tool_activity_for_task(
         }
     });
     let codex_ws = !is_sse_body
-        && (paper || crate::audio_request::is_follow_up(task) || crate::audio_request::is_prompt(task))
+        && (paper || crate::audio_request::requires_audio_websocket(task))
         && request.is_some_and(|r| r["type"] == "response.create");
     let warmup = codex_ws && request.is_some_and(is_codex_ws_warmup_request);
     let search_model = request.is_some_and(crate::policy::request_uses_chat_search_model);
@@ -28188,7 +28188,7 @@ impl RelayDaemon {
         Box::pin(guard.open_ws_session_locked(upgrade_split, pre_send_admitted, on_101_head)).await
     }
 
-    /// Open an audio follow-up socket with one fresh TLS handshake if the
+    /// Open a follow-up or single-use prompt socket with one fresh TLS handshake if the
     /// upstream verifiably closed before replying. Other tasks get one attempt.
     /// The admission guard runs again before sending the new upgrade request.
     pub async fn open_ws_session_with_setup_recovery<FPre, FResp>(
@@ -28209,7 +28209,7 @@ impl RelayDaemon {
         ))
         .await;
         if result.as_ref().is_err_and(|e| e.is::<EmptyUpgradeClose>())
-            && crate::audio_request::is_follow_up(guard.config.task_id.as_deref())
+            && crate::audio_request::requires_audio_websocket(guard.config.task_id.as_deref())
             && !guard.any_audit_failed
             && !guard.daemon_broken
             && !guard.ferret.is_poisoned()
@@ -32357,7 +32357,7 @@ impl RelayDaemonInner {
                     // No WebSocket frame has been sent. Treat the alert as a
                     // claim until local TLS replay verifies the exact close_notify
                     // and an empty application transcript, including any 1xx.
-                    let empty_close = crate::audio_request::is_follow_up(task_id.as_deref())
+                    let empty_close = crate::audio_request::requires_audio_websocket(task_id.as_deref())
                         && cid == Some(conn_id)
                         && message == "upstream TLS alert during WS 101 upgrade: level=1 desc=0"
                         && pooled.turns_completed == 0
@@ -40594,11 +40594,13 @@ data: {}
             "chatgpt.com",
         )?;
         let key = Arc::new(PqDualKeypair::generate()?);
-        for case in ["recover", "twice", "partial", "fatal", "ordinary", "guard"] {
+        for case in ["recover", "twice", "partial", "fatal", "ordinary", "guard", "prompt", "prompt-partial"] {
             let upstream = TcpListener::bind("127.0.0.1:0").await?;
             let verifier = TcpListener::bind("127.0.0.1:0").await?;
             let task = if case == "ordinary" {
                 "fixture"
+            } else if case.starts_with("prompt") {
+                "prompt-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
             } else {
                 "audio-v4:30122711-2147-4222-abcd-314420000006"
             };
@@ -40624,7 +40626,8 @@ data: {}
             let server = tokio::spawn(async move {
                 run_verifier_connection(verifier.accept().await?.0, signer, cfg).await
             });
-            let attempts = if matches!(case, "recover" | "twice" | "guard") {
+            let recovered = matches!(case, "recover" | "prompt");
+            let attempts = if recovered || matches!(case, "twice" | "guard") {
                 2
             } else {
                 1
@@ -40641,8 +40644,8 @@ data: {}
                         break;
                     }
                     let reply = match (case, attempt) {
-                        ("recover", 2) => None,
-                        ("partial", _) => Some((&b"HTTP/1.1 4"[..], &[1, 0][..])),
+                        ("recover" | "prompt", 2) => None,
+                        ("partial" | "prompt-partial", _) => Some((&b"HTTP/1.1 4"[..], &[1, 0][..])),
                         ("fatal", _) => Some((&b""[..], &[2, 40][..])),
                         _ => Some((&b""[..], &[1, 0][..])),
                     };
@@ -40672,8 +40675,8 @@ data: {}
             )
             .await?;
             assert_eq!(admissions, attempts, "{case}: {opened:?}");
-            assert_eq!(heads, usize::from(case == "recover"), "{case}");
-            if case == "recover" {
+            assert_eq!(heads, usize::from(recovered), "{case}");
+            if recovered {
                 let mut ws = opened?.session;
                 relay.close_ws_session_and_audit(&mut ws).await?;
             } else {
@@ -40687,7 +40690,7 @@ data: {}
             let audits = relay.recorded_audits().await;
             assert_eq!(audits.len(), attempts, "{case}");
             assert!(audits.iter().all(|a| a.turns_completed == 0));
-            let clean = !matches!(case, "partial" | "fatal" | "ordinary");
+            let clean = !matches!(case, "partial" | "prompt-partial" | "fatal" | "ordinary");
             assert_eq!(audits.iter().all(|a| a.anti_body_tamper_ok), clean, "{case}");
             if audits.len() == 2 {
                 assert_ne!(audits[0].conn_id, audits[1].conn_id);

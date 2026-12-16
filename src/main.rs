@@ -10506,8 +10506,8 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
         Arc::new(verifier_pubkey_path.into_iter().collect());
 
     let ctx = RelayServerContext {
-        follow_up_socket: (noldor::audio_request::is_follow_up(task_id.as_deref())
-            || noldor::audio_request::is_prompt(task_id.as_deref())).then(Arc::default),
+        follow_up_socket: noldor::audio_request::requires_audio_websocket(task_id.as_deref())
+            .then(Arc::default),
         out_dir_lock: out_dir_lock.clone(),
         daemon: daemon.clone(),
         upstream_host,
