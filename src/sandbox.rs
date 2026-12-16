@@ -9524,7 +9524,11 @@ fn resolve_agy_flags<'a>(
         // Only use the canonical name to recognize the family. Preserve the caller's
         // spelling, provider prefix and trailing context tag in the actual argument.
         if !canonical.starts_with("claude-") && !canonical.starts_with("claude ") {
-            flags.effort = None;
+            flags.effort = if canonical == "gemini-4-neon" {
+                requested.or(tier)
+            } else {
+                None
+            };
             if let (Some(effort), None) = (requested, tier) {
                 let base = strip_context_bracket_suffix(m);
                 let context = &m[base.len()..];
@@ -9576,6 +9580,7 @@ fn resolve_agy_flags<'a>(
                     )
                 })?;
                 check_effort(effort, "extra_args --effort")?;
+                flags.effort = None; // The caller already supplied the flag.
             }
             "settings" | "output-format" | "input-format" | "print-timeout" => {
                 flags.has_settings |= name == "settings";
@@ -9590,8 +9595,8 @@ fn resolve_agy_flags<'a>(
 }
 
 /// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) with explicit runner
-/// options. Claude and the default model take an explicit effort flag. Other models
-/// retain AGY's model-suffix convention.
+/// options. Claude and the default model take an explicit effort flag. Neon uses
+/// both the model suffix and the explicit flag. Other models use the suffix alone.
 pub fn build_agy_command_with_run_options(
     workspace: &CleanWorkspace,
     proxy_url: &str,
@@ -20897,6 +20902,21 @@ mod tests {
                 &["--model=gemini-test-xhigh"],
             ),
             (
+                Some("gemini-4-neon"),
+                Some(XHigh),
+                &["--model=gemini-4-neon-xhigh", "--effort=xhigh"],
+            ),
+            (
+                Some("gemini-4-neon-xhigh"),
+                Some(XHigh),
+                &["--model=gemini-4-neon-xhigh", "--effort=xhigh"],
+            ),
+            (
+                Some("gemini-4-neon-xhigh"),
+                None,
+                &["--model=gemini-4-neon-xhigh", "--effort=xhigh"],
+            ),
+            (
                 Some("gemini-test[64K]"),
                 Some(High),
                 &["--model=gemini-test-high[64K]"],
@@ -20933,6 +20953,10 @@ mod tests {
             expected.push("-p=outline");
             assert_eq!(args, expected, "model={model:?}, effort={effort:?}");
         }
+        let neon = Some("gemini-4-neon-xhigh");
+        let provided = resolve_agy_flags(neon, Some(XHigh), &["--effort=xhigh".into()])?;
+        assert_eq!(provided.effort, None);
+        assert!(resolve_agy_flags(neon, Some(XHigh), &["--effort=high".into()]).is_err());
         let conflict = build(Some("gemini-test-xhigh"), Some(High)).unwrap_err();
         assert!(
             conflict

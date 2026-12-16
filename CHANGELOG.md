@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Stop a managed provider run as soon as a connection fails its audit. A later retry cannot repair the earlier connection. Keep the first failure reason and continue to allow retries after a clean audit. The verifier protocol, signed receipts and standalone relay are unchanged.
 - Supply an isolated Codex app-server configuration for audio and single-use prompts. Preserve the requested effort, choose the transport from the task, allow time for proof setup and disable provider retries for recordings.
+- Pass Neon’s effort explicitly to Antigravity as well as in the model suffix. Reject conflicting values before starting a session.
 
 ## [0.4.25] - 2026-12-16
 
