@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.24] - 2026-12-16
+
+- Allow one fresh WebSocket setup for an audio follow-up or ordered prompt when the TLS audit proves a clean close with no application bytes and no turns. A model request still gets one dispatch. The verifier protocol and signed fields stay unchanged.
+
 ## [0.4.23] - 2026-12-16
 
 - Support one single-use WebSocket prompt with ordered MPEG attachments, a durable cross-account task check and an independently verifiable summary and reveal. Existing receipt fields and daemon messages retain their wire format.

@@ -369,7 +369,7 @@ For a dedicated two-turn session, use an `audio-v2:` task with keep-alive enable
 
 #### Parallel audio sessions
 
-The audio relay can repeat the initial WebSocket upgrade once if the close audit proves the upstream returned no application bytes and sent a clean TLS close. The new connection must pass the usual checks. This happens before the first model request. Keep model retries disabled.
+For audio follow-ups and single-use prompts the relay can repeat the initial WebSocket upgrade once if the close audit proves the upstream returned no application bytes and sent a clean TLS close. The new connection must pass the usual checks. This happens before the first model request. Keep model retries disabled.
 
 Give each recording a distinct task ID, relay port and output directory. Keep the turns for one recording in order on its own connection. Bound the number of active recordings by the service and account limits. Drain running sessions before renewing shared access.
 
@@ -467,7 +467,7 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.23` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.24` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
 | **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 

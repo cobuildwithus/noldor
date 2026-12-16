@@ -134,6 +134,11 @@ pub fn is_handoff(task: Option<&str>) -> bool {
     task.is_some_and(|id| id.starts_with("audio-v2:"))
 }
 
+/// These tasks must use one WebSocket for the entire model exchange.
+pub fn requires_audio_websocket(task: Option<&str>) -> bool {
+    is_follow_up(task) || is_prompt(task)
+}
+
 pub fn is_follow_up(task: Option<&str>) -> bool {
     task.is_some_and(|id| id.starts_with("audio-v3:")) || has_continuation(task)
 }
