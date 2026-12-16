@@ -164,9 +164,7 @@ pub(super) fn check_archive(
     ),
     answers: &[String],
 ) -> Result<()> {
-    use noldor::summary::{
-        decrypt_audit_archive, read_verified_generation_bundle, verify_archive_merkle_root,
-    };
+    use noldor::summary::{read_verified_generation_bundle, verify_archive_merkle_root};
     let p = &summary.payload;
     ensure!(
         p.chain_verified
@@ -177,9 +175,7 @@ pub(super) fn check_archive(
     );
     let (_, summary_path, archive_path, key_path) = paths;
     let files = read_verified_generation_bundle(summary_path, archive_path, key_path)?;
-    let mut key = Zeroizing::new([0u8; 32]);
-    hex::decode_to_slice(std::str::from_utf8(&files.key_bytes)?.trim(), &mut key[..])?;
-    let archive = decrypt_audit_archive(&files.enc_bytes, &key)?;
+    let archive = files.decrypt_archive()?;
     verify_archive_merkle_root(summary, &archive)?;
     for (turn, answer) in archive.turns.iter().zip(answers) {
         let body = Zeroizing::new(super::decode_leaf_body(&turn.response_body_zstd_b64));

@@ -90,9 +90,9 @@ use noldor::{
     },
     summary::{
         AssuranceTier, LOCAL_AUDIT_ARCHIVE_VERSION, LocalAuditArchive, LocalAuditTurnEntry,
-        MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES, MAX_AUDIT_ARCHIVE_PLAINTEXT_BYTES,
+        MAX_AUDIT_ARCHIVE_PLAINTEXT_BYTES,
         MAX_SUMMARY_RECEIPT_FILE_BYTES, RevealedTurnsBundle, SignedSummaryReceipt,
-        collect_bundle_protected_paths, decrypt_audit_archive,
+        collect_bundle_protected_paths,
         dir_is_case_sensitive_for_path, encrypt_audit_archive, generate_audit_key,
         is_valid_repo_commit_or_digest, parse_revealed_turns_bundle_bounded,
         paths_refer_to_same_target, persist_summary_and_audit_bundle_atomic,
@@ -701,6 +701,12 @@ struct VerifyArgs {
     /// Optional selective-reveal bundle JSON (`noldor reveal`) verified against `--summary-receipt`'s Merkle root.
     #[arg(long, requires = "summary_receipt")]
     revealed: Option<PathBuf>,
+    /// Check every local request and response without exporting a decrypted transcript.
+    #[arg(long, requires_all = ["summary_receipt", "audit_key"])]
+    audit_log: Option<PathBuf>,
+    /// Path to the matching private audit key file. Use with --audit-log.
+    #[arg(long, requires_all = ["summary_receipt", "audit_log"])]
+    audit_key: Option<PathBuf>,
     /// Minimum required assurance tier for `--summary-receipt` (`api-provenance`, `pinned-sandbox`, or `pure-inference`).
     #[arg(long, value_enum, requires = "summary_receipt")]
     require_tier: Option<AssuranceTier>,
@@ -14015,6 +14021,8 @@ struct SummaryReceiptVerifySummary {
     verifier_require_commit_before_decrypt: bool,
     repo_commit_sha: Option<String>,
     revealed_turns_verified: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_turns_verified: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -14052,6 +14060,11 @@ fn load_signed_summary_receipt(path: &Path) -> Result<(PathBuf, SignedSummaryRec
             path.display()
         )
     })?;
+    let receipt = parse_summary_receipt(&resolved_path, &bytes)?;
+    Ok((resolved_path, receipt))
+}
+
+fn parse_summary_receipt(resolved_path: &Path, bytes: &[u8]) -> Result<SignedSummaryReceipt> {
     if bytes.len() > MAX_SUMMARY_RECEIPT_FILE_BYTES {
         bail!(
             "summary receipt {} exceeds maximum allowed size ({} > {} bytes)",
@@ -14060,13 +14073,12 @@ fn load_signed_summary_receipt(path: &Path) -> Result<(PathBuf, SignedSummaryRec
             MAX_SUMMARY_RECEIPT_FILE_BYTES
         );
     }
-    let receipt = serde_json::from_slice(&bytes).with_context(|| {
+    serde_json::from_slice(bytes).with_context(|| {
         format!(
             "parse SignedSummaryReceipt JSON from {}",
             resolved_path.display()
         )
-    })?;
-    Ok((resolved_path, receipt))
+    })
 }
 
 fn load_revealed_turns_bundle(path: &Path) -> Result<RevealedTurnsBundle> {
@@ -14209,6 +14221,8 @@ fn cmd_verify(args: VerifyArgs) -> Result<()> {
         receipt: receipt_path,
         summary_receipt: summary_receipt_path,
         revealed: revealed_path,
+        audit_log,
+        audit_key,
         require_tier,
         require_strict_body_zk,
         expected_repo_commit_sha,
@@ -14226,6 +14240,11 @@ fn cmd_verify(args: VerifyArgs) -> Result<()> {
     if receipt_path.is_none() && chain_paths.is_empty() && summary_receipt_path.is_none() {
         bail!("at least one of --receipt, --chain, or --summary-receipt is required");
     }
+    let archive_paths = match (audit_log.as_deref(), audit_key.as_deref()) {
+        (Some(log), Some(key)) if summary_receipt_path.is_some() => Some((log, key)),
+        (None, None) => None,
+        _ => bail!("archive verification requires --summary-receipt, --audit-log and --audit-key"),
+    };
     // [R12-SC-M3 / R12-NS-M10] Protect ALL supplied inputs PLUS one unified bundle protection set
     // covering BOTH direct-generation layouts (parent `.gen.json`/`.gen.lock` sidecars + case
     // aliases) AND top-level compatibility layouts (compatibility `audit.enc`/`audit.key`/sidecars
@@ -14239,7 +14258,7 @@ fn cmd_verify(args: VerifyArgs) -> Result<()> {
         .cloned()
         .collect();
     if let Some(sp) = summary_receipt_path.as_deref() {
-        for p in collect_bundle_protected_paths(sp, sp, None, None) {
+        for p in collect_bundle_protected_paths(sp, sp, audit_log.as_deref(), audit_key.as_deref()) {
             if !verify_protected_inputs.contains(&p) {
                 verify_protected_inputs.push(p);
             }
@@ -14380,14 +14399,28 @@ fn cmd_verify(args: VerifyArgs) -> Result<()> {
     };
 
     let summary_receipt_report = if let Some(path) = &summary_receipt_path {
-        let (resolved_summary_path, sum_rcpt) = load_signed_summary_receipt(path)?;
+        let archive = archive_paths
+            .map(|(log, key)| read_verified_generation_bundle(path, log, key))
+            .transpose()?;
+        let (resolved_summary_path, sum_rcpt) = if let Some(files) = &archive {
+            (
+                files.summary_path.clone(),
+                parse_summary_receipt(&files.summary_path, &files.summary_bytes)?,
+            )
+        } else {
+            load_signed_summary_receipt(path)?
+        };
         // [R10-SC-M2 / R10-NS-M2 / R11-SC-M5 / R11-NS-M9 / R12-SC-M3 / R12-NS-M10] Protect the
         // complete unified bundle set across BOTH direct-generation AND top-level compatibility
         // layouts (including case aliases, parent manifest/lock sidecars, compatibility
         // `audit.enc`/`audit.key` + sidecars, and active-generation siblings) against BOTH
         // `--summary` and `--request-body-out` writes before emitting output files.
-        let resolved_summary_protected =
-            collect_bundle_protected_paths(path, &resolved_summary_path, None, None);
+        let resolved_summary_protected = collect_bundle_protected_paths(
+            path,
+            &resolved_summary_path,
+            archive.as_ref().map(|files| files.enc_path.as_path()),
+            archive.as_ref().map(|files| files.key_path.as_path()),
+        );
         for (flag, maybe_out) in [
             ("--summary", summary_out.as_deref()),
             ("--request-body-out", request_body_out.as_deref()),
@@ -14465,6 +14498,9 @@ fn cmd_verify(args: VerifyArgs) -> Result<()> {
                 &expected_binding,
             )?;
         }
+        let archive_turns_verified = archive
+            .map(|files| verified_sum.verify_archive(&files.decrypt_archive()?))
+            .transpose()?;
         let revealed_count = if let Some(rev_path) = &revealed_path {
             let bundle = load_revealed_turns_bundle(rev_path)?;
             let count = verified_sum
@@ -14511,6 +14547,7 @@ fn cmd_verify(args: VerifyArgs) -> Result<()> {
             verifier_require_commit_before_decrypt: p.verifier_require_commit_before_decrypt,
             repo_commit_sha: p.repo_commit_sha.clone(),
             revealed_turns_verified: revealed_count,
+            archive_turns_verified,
         })
     } else {
         if tee_pin.is_some() {
@@ -14658,21 +14695,7 @@ fn cmd_reveal(args: RevealArgs) -> Result<()> {
     resolved_protected.push(resolved_parent.join(RUN_LOCK_FILENAME));
     ensure_not_protected_input_path(&resolved_protected, &out_path, "--out reveal bundle")?;
 
-    if bundle_files.summary_bytes.len() > MAX_SUMMARY_RECEIPT_FILE_BYTES {
-        bail!(
-            "summary receipt {} exceeds maximum allowed size ({} > {} bytes)",
-            bundle_files.summary_path.display(),
-            bundle_files.summary_bytes.len(),
-            MAX_SUMMARY_RECEIPT_FILE_BYTES
-        );
-    }
-    let summary: SignedSummaryReceipt = serde_json::from_slice(&bundle_files.summary_bytes)
-        .with_context(|| {
-            format!(
-                "parse SignedSummaryReceipt JSON from {}",
-                bundle_files.summary_path.display()
-            )
-        })?;
+    let summary = parse_summary_receipt(&bundle_files.summary_path, &bundle_files.summary_bytes)?;
     let verified = verify_summary_for_reveal(&summary, None).with_context(|| {
         format!(
             "verify summary receipt {}",
@@ -14680,38 +14703,7 @@ fn cmd_reveal(args: RevealArgs) -> Result<()> {
         )
     })?;
 
-    let key_text = std::str::from_utf8(bundle_files.key_bytes.as_slice()).with_context(|| {
-        format!(
-            "audit key file {} is not valid UTF-8",
-            bundle_files.key_path.display()
-        )
-    })?;
-    let trimmed_key = key_text.trim();
-    if trimmed_key.len() != 64 {
-        bail!(
-            "invalid audit key hex length in {}: expected 64 hex chars (32 bytes), got {}",
-            bundle_files.key_path.display(),
-            trimmed_key.len()
-        );
-    }
-    let mut key = Zeroizing::new([0u8; 32]);
-    hex::decode_to_slice(trimmed_key, &mut key[..]).with_context(|| {
-        format!(
-            "invalid hex in audit key file {}",
-            bundle_files.key_path.display()
-        )
-    })?;
-
-    if bundle_files.enc_bytes.len() > MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES {
-        bail!(
-            "encrypted audit log {} exceeds maximum allowed size ({} > {} bytes)",
-            bundle_files.enc_path.display(),
-            bundle_files.enc_bytes.len(),
-            MAX_AUDIT_ARCHIVE_CIPHERTEXT_BYTES
-        );
-    }
-    let archive = decrypt_audit_archive(&bundle_files.enc_bytes, &key)?;
-
+    let archive = bundle_files.decrypt_archive()?;
     let (bundle, bundle_json) = reveal_turns_with_json(&summary, &archive, &turns)?;
     verified
         .verify_turns(&bundle)
@@ -16391,6 +16383,21 @@ mod tests {
     }
 
     #[test]
+    fn verify_requires_a_complete_archive() {
+        for missing in ["--summary-receipt", "--audit-log", "--audit-key"] {
+            let mut args = vec!["noldor", "verify", "--receipt", "wire"];
+            for option in ["--summary-receipt", "--audit-log", "--audit-key"] {
+                if option != missing {
+                    args.extend([option, "file"]);
+                }
+            }
+            let err = Cli::try_parse_from(args).err().expect("incomplete archive");
+            assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+            assert!(err.to_string().contains(missing));
+        }
+    }
+
+    #[test]
     fn v020_summary_receipt_reveal_and_verify_end_to_end() {
         use noldor::protocol::base64_encode;
         use noldor::summary::{
@@ -16540,6 +16547,54 @@ mod tests {
         };
         write_encrypted_audit_files(&archive, &enc_path, &key_path)
             .expect("write encrypted audit files");
+
+        let report = dir.0.join("private-check.json");
+        let verify_archive = |log: &Path, key: &Path, output: &Path| -> Result<()> {
+            let cli = Cli::try_parse_from([
+                "noldor",
+                "verify",
+                "--verifier-pubkey",
+                vk_path.to_str().unwrap(),
+                "--summary-receipt",
+                sum_path.to_str().unwrap(),
+                "--audit-log",
+                log.to_str().unwrap(),
+                "--audit-key",
+                key.to_str().unwrap(),
+                "--summary",
+                output.to_str().unwrap(),
+            ])?;
+            let Cmd::Verify(args) = cli.cmd else {
+                unreachable!()
+            };
+            cmd_verify(args)
+        };
+        verify_archive(&enc_path, &key_path, &report).expect("verify every encrypted turn");
+        let checked: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        let details = &checked["summary_receipt"];
+        assert_eq!(details["archive_turns_verified"], 3);
+        assert!(details["revealed_turns_verified"].is_null());
+        assert!(details.get("initial_prompt_text").is_none());
+        assert!(details.get("final_output_text").is_none());
+        assert!(!rev_path.exists());
+
+        // Test the body commitment independently of the encryption and leaf hashes.
+        let other_log = dir.0.join("other.enc");
+        let other_key = dir.0.join("other.key");
+        write_encrypted_audit_files(&archive, &other_log, &other_key).unwrap();
+        verify_archive(&other_log, &other_key, &report).unwrap();
+        for protected in [&other_key, &other_log] {
+            let error = verify_archive(&other_log, &other_key, protected).unwrap_err();
+            assert!(error.to_string().contains("protected input"));
+        }
+        assert!(verify_archive(&enc_path, &other_key, &report).is_err());
+
+        let mut changed = archive.clone();
+        changed.turns[1].response_body_zstd_b64 = archive.turns[0].response_body_zstd_b64.clone();
+        write_encrypted_audit_files(&changed, &other_log, &other_key).unwrap();
+        let error = verify_archive(&other_log, &other_key, &report).unwrap_err();
+        assert!(format!("{error:#}").contains("SHA-384 mismatch"));
 
         // 0. cmd_reveal MUST refuse to overwrite audit.key / audit.enc / summary receipt!
         cmd_reveal(RevealArgs {

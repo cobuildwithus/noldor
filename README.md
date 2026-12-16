@@ -320,6 +320,15 @@ Run the Verifier with `--ephemeral-key --summary-only` (or via the included mult
   --out-dir ./out-summary \
   --prompt "Explain post-quantum ML-KEM in two sentences."
 
+# Check every archived request and response locally. The JSON report includes
+# summary_receipt.archive_turns_verified and omits the archived bodies.
+./target/release/noldor verify \
+  --summary-receipt ./out-summary/conn-001.summary.receipt.json \
+  --audit-log ./out-summary/conn-001.audit.enc \
+  --audit-key ./out-summary/conn-001.audit.key \
+  --verifier-pubkey verifier.pqpub.json \
+  --policy-preset frontier-high
+
 # Selectively reveal turn 1 from the local encrypted archive and verify offline against the Merkle root
 ./target/release/noldor reveal \
   --summary-receipt ./out-summary/conn-001.summary.receipt.json \
@@ -335,6 +344,8 @@ Run the Verifier with `--ephemeral-key --summary-only` (or via the included mult
   --policy-preset frontier-high \
   --require-tier api-provenance
 ```
+
+Keep the key and archive private. The archive check authenticates the bytes in the conversation, including tool results sent to the model. For independent evidence of a tool's execution, verify its artifact receipt or reproduce the operation. A valid archive can still describe an incomplete session. Check the run status and the task's requirements before relying on it.
 
 Summary receipts classify every session honestly into one of three `AssuranceTier`s:
 - **`api-provenance`**: multi-turn / tool-using / system-prompted sessions (proves authentic lab TLS, model, reasoning effort, anti-Sybil nullifier, and full tool-argument continuity; local tools remain Prover-controlled).
