@@ -533,6 +533,7 @@ struct RelayArgs {
     #[arg(long = "forbid-pii")]
     forbid_pii: Vec<String>,
     /// Optional anti-Sybil task identifier bound into attested receipts and per-task account nullifiers.
+    /// For one ordered audio prompt use prompt-v1: and a 64-character lowercase SHA-256 task ID.
     /// For Codex audio use audio-v1: for a single request or audio-v2: for a two-turn handoff.
     /// Use audio-v3: for one text follow-up or audio-v4: for two after a WebSocket audio handoff.
     #[arg(long)]
@@ -842,7 +843,7 @@ fn main() -> Result<std::process::ExitCode> {
         let task = args.task_id.as_deref();
         // A listener launches one relay per recording. Keep the network
         // available during a busy turn without reserving a worker per core.
-        if noldor::audio_request::is_handoff(task) || noldor::audio_request::is_follow_up(task) {
+        if noldor::audio_request::is_handoff(task) || noldor::audio_request::requires_audio_websocket(task) {
             builder.worker_threads(2);
         }
     }
@@ -6432,14 +6433,41 @@ impl SummaryFinalizeState {
 }
 
 #[derive(Default)]
-struct FollowUpSocket {
-    opened: AtomicBool,
+struct AudioRelay {
+    single_socket: bool,
+    started: AtomicBool,
     response_withheld: AtomicBool,
+    proof_written: AtomicBool,
+}
+
+impl AudioRelay {
+    fn for_task(task: Option<&str>) -> Option<Arc<Self>> {
+        use noldor::audio_request::{is_handoff, is_isolated, requires_audio_websocket};
+
+        let single_socket = requires_audio_websocket(task);
+        (single_socket || is_isolated(task) || is_handoff(task))
+            .then(|| Arc::new(Self { single_socket, ..Self::default() }))
+    }
+
+    fn admit(&self, websocket: bool) -> bool {
+        if self.single_socket && !websocket {
+            return false;
+        }
+        let started = self.started.swap(true, Ordering::AcqRel);
+        !self.single_socket || !started
+    }
+
+    fn check_completion(&self) -> Result<()> {
+        if self.started.load(Ordering::Acquire) && !self.proof_written.load(Ordering::Acquire) {
+            bail!("incomplete audio session: no summary with the requested proof was written");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
 struct RelayServerContext {
-    follow_up_socket: Option<Arc<FollowUpSocket>>,
+    audio_relay: Option<Arc<AudioRelay>>,
     out_dir_lock: Arc<OutDirExclusiveLock>,
     daemon: RelayDaemon,
     upstream_host: String,
@@ -7814,6 +7842,14 @@ async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id
         }
     };
 
+    // A partial transcript can have a valid signature but no task-specific evidence.
+    let payload = &summary_receipt.payload;
+    if let Some(audio) = &ctx.audio_relay
+        && (payload.audio_request.is_some() || payload.prompt_inputs.is_some())
+    {
+        audio.proof_written.store(true, Ordering::Release);
+    }
+
     eprintln!(
         "[relay summary] conn={conn_id} tier={} turns={} merkle={}.. summary={} audit_enc={}",
         summary_receipt.payload.assurance_tier,
@@ -8364,7 +8400,7 @@ async fn handle_local_ws_socket(
     // BEFORE returning `raw_101_head` to this handler.
     let upgrade = match ctx
         .daemon
-        .open_ws_session_with_guards(
+        .open_ws_session_with_setup_recovery(
             &split,
             || revalidate_admitted_request_pre_send(&ctx, &split, &[], "WS upgrade"),
             |raw_head| {
@@ -8523,7 +8559,14 @@ async fn handle_local_ws_socket(
                             break;
                         }
                     };
-                    if ctx.follow_up_socket.is_some() && !audio_turns.accept(&sanitized_bytes) {
+                    if ctx.audio_relay.as_ref().is_some_and(|audio| audio.single_socket)
+                        && !audio_turns.accept(&sanitized_bytes)
+                    {
+                        if noldor::audio_request::is_follow_up(ws_session.task_id()) {
+                            eprintln!(
+                                "[relay] invalid_audio_sequence. Each follow-up needs one new user message on the same socket. If Codex refreshed its tools, set features.apps=false on the recording thread."
+                            );
+                        }
                         send_local_ws_close(&mut local_sock, 1008, "invalid_audio_sequence").await;
                         break;
                     }
@@ -8939,9 +8982,9 @@ async fn handle_local_ws_socket(
                             eprintln!("[relay ws conn={ws_conn_id}] turn FAILED: {err_msg}");
                             if !wrote_any
                                 && e.is::<noldor::protocol::WithheldResponse>()
-                                && let Some(socket) = &ctx.follow_up_socket
+                                && let Some(audio) = &ctx.audio_relay
                             {
-                                socket.response_withheld.store(true, Ordering::Release);
+                                audio.response_withheld.store(true, Ordering::Release);
                             }
                             let is_sybil = err_msg.contains("SYBIL_DUPLICATE");
                             let is_policy = err_msg.contains("POLICY_REJECTED");
@@ -9577,15 +9620,15 @@ async fn handle_local_relay_socket(
 
         // A CLI may retry a closed socket with its full history or switch to
         // HTTP. A follow-up must stay on the original connection.
-        if let Some(socket) = &ctx.follow_up_socket
-            && (!is_websocket_upgrade_request(&raw_head) || socket.opened.swap(true, Ordering::AcqRel))
+        let websocket = is_websocket_upgrade_request(&raw_head);
+        if let Some(audio) = &ctx.audio_relay && !audio.admit(websocket)
         {
             raw_head.zeroize();
             write_json_http_error(&mut local_sock, "409 Conflict", "audio_session_required",
                 "Audio follow-ups require one continuous WebSocket session").await;
             break;
         }
-        if is_websocket_upgrade_request(&raw_head) {
+        if websocket {
             if !body.is_empty() {
                 raw_head.zeroize();
                 write_json_http_error(
@@ -10445,6 +10488,7 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
     let pii_guard = Arc::new(
         PiiGuard::new(pii_mode)
             .with_scrub_local_paths(scrub_home_paths)
+            .with_prompt_inputs(noldor::audio_request::is_prompt(task_id.as_deref()))
             .with_audio_handoff(noldor::audio_request::is_handoff(task_id.as_deref())
                 || noldor::audio_request::is_follow_up(task_id.as_deref()))
             .with_forbidden_literals(forbid_pii)
@@ -10502,7 +10546,7 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
         Arc::new(verifier_pubkey_path.into_iter().collect());
 
     let ctx = RelayServerContext {
-        follow_up_socket: noldor::audio_request::is_follow_up(task_id.as_deref()).then(Arc::default),
+        audio_relay: AudioRelay::for_task(task_id.as_deref()),
         out_dir_lock: out_dir_lock.clone(),
         daemon: daemon.clone(),
         upstream_host,
@@ -10711,8 +10755,8 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
                     .unwrap_or_default();
                 // A withheld response can also prevent the final close audit.
                 // Preserve the failure and its cause, even after HTTP fallback.
-                let withheld = ctx.follow_up_socket.as_ref().is_some_and(|socket| {
-                    socket.response_withheld.load(Ordering::Acquire)
+                let withheld = ctx.audio_relay.as_ref().is_some_and(|audio| {
+                    audio.response_withheld.load(Ordering::Acquire)
                 }) && secret_leak_errs.is_empty() && pii_errs.is_empty();
                 if !audit_errors.is_empty() {
                     let audit = anyhow::anyhow!(
@@ -10754,6 +10798,9 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
                 }
                 if withheld {
                     bail!(noldor::protocol::WithheldResponse);
+                }
+                if ctx.summary_only && let Some(audio) = &ctx.audio_relay {
+                    audio.check_completion()?;
                 }
                 break;
             }
@@ -12814,7 +12861,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     }
 
     let relay_ctx = RelayServerContext {
-        follow_up_socket: None,
+        audio_relay: None,
         out_dir_lock: out_dir_lock.clone(),
         daemon: daemon.clone(),
         upstream_host: upstream_host.clone(),
@@ -14938,6 +14985,31 @@ mod tests {
     }
 
     #[test]
+    fn started_audio_session_needs_a_persisted_task_proof() {
+        assert!(AudioRelay::for_task(Some("reading:trial")).is_none());
+        for version in 1..=4 {
+            let audio = AudioRelay::for_task(Some(&format!("audio-v{version}:trial"))).unwrap();
+            audio.check_completion().unwrap();
+            if version >= 3 {
+                assert!(!audio.admit(false));
+                assert!(audio.admit(true));
+                assert!(!audio.admit(true));
+            } else {
+                assert!(audio.admit(false));
+                assert!(audio.admit(false));
+            }
+            assert!(audio.check_completion().is_err());
+            audio.proof_written.store(true, Ordering::Release);
+            audio.check_completion().unwrap();
+        }
+        let task = format!("prompt-v1:{}", "a".repeat(64));
+        let prompt = AudioRelay::for_task(Some(&task)).unwrap();
+        assert!(!prompt.admit(false));
+        assert!(prompt.admit(true));
+        assert!(prompt.check_completion().is_err());
+    }
+
+    #[test]
     fn withheld_audio_response_is_distinct_from_privacy_and_transport_errors() {
         use noldor::protocol::WithheldResponse;
         use std::process::ExitCode;
@@ -16260,6 +16332,7 @@ mod tests {
             strict_body_zk_all_turns: Some(true),
             tool_calls_seen: None,
             audio_request: None,
+            prompt_inputs: None,
             tools_seen: Some(false),
             commit_before_decrypt: true,
             verifier_require_commit_before_decrypt: true,
@@ -18017,6 +18090,7 @@ mod tests {
                 strict_body_zk_all_turns: Some(true),
                 tool_calls_seen: None,
                 audio_request: None,
+                prompt_inputs: None,
                 tools_seen: Some(false),
                 commit_before_decrypt: true,
                 verifier_require_commit_before_decrypt: true,
@@ -18772,6 +18846,7 @@ mod tests {
                         strict_body_zk_all_turns: Some(true),
                         tool_calls_seen: None,
                         audio_request: None,
+                        prompt_inputs: None,
                         tools_seen: Some(false),
                         commit_before_decrypt: true,
                         verifier_require_commit_before_decrypt: true,
@@ -19189,6 +19264,7 @@ mod tests {
                     strict_body_zk_all_turns: Some(true),
                     tool_calls_seen: None,
                     audio_request: None,
+                    prompt_inputs: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,
@@ -19530,6 +19606,7 @@ mod tests {
                         strict_body_zk_all_turns: Some(true),
                         tool_calls_seen: None,
                         audio_request: None,
+                        prompt_inputs: None,
                         tools_seen: Some(false),
                         commit_before_decrypt: true,
                         verifier_require_commit_before_decrypt: true,
@@ -19907,6 +19984,7 @@ mod tests {
                     strict_body_zk_all_turns: Some(true),
                     tool_calls_seen: None,
                     audio_request: None,
+                    prompt_inputs: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,
@@ -20309,6 +20387,7 @@ mod tests {
                     strict_body_zk_all_turns: strict_all,
                     tool_calls_seen: None,
                     audio_request: None,
+                    prompt_inputs: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,
@@ -21290,7 +21369,7 @@ mod tests {
             create_private_output_dir(&out_dir).expect("create relay out_dir");
             let secret_leak_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let ctx = RelayServerContext {
-                follow_up_socket: None,
+                audio_relay: None,
                 out_dir_lock: Arc::new(acquire_out_dir_exclusive_lock(&out_dir).unwrap()),
                 daemon,
                 upstream_host: "api.anthropic.com".to_string(),
@@ -22086,7 +22165,7 @@ mod tests {
             let secret_leak_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let pii_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let ctx = RelayServerContext {
-                follow_up_socket: None,
+                audio_relay: None,
                 out_dir_lock: Arc::new(acquire_out_dir_exclusive_lock(&out_dir).unwrap()),
                 daemon,
                 upstream_host: "api.openai.com".to_string(),

@@ -7,12 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.22] - 2026-12-16
+## [0.4.25] - 2026-12-16
 
 - Use streaming HTTP for isolated Codex runs with ChatGPT sign-in. Recognize passive response metadata across verified tasks and keep native tool sessions linked when Codex omits redundant turn metadata.
-- Recognize typed Codex user metadata on audio inputs and follow-ups. Keep unknown provenance out of verified tool-free audio results.
+- Make Codex audio template hashes reproducible across fresh runs with typed message metadata. Accept typed reply metadata in two-turn handoffs only when the first answer matches. Keep developer instructions, provenance, and file order bound. Earlier single-turn receipts still verify.
 - Give Claude Code and Antigravity time to receive the first byte of a verified response. Keep the shorter idle timeout after the stream starts.
-- Stop on terminal verifier rejections and report the original cause even if a provider retries. Treat incomplete connection audits as failed runs. The signed fields and daemon protocol remain unchanged.
+- Stop on terminal verifier rejections and report the original cause even if a provider retries. Fail on incomplete connection audits or a started summary-only audio session missing its required proof. The signed fields and daemon protocol remain unchanged.
+- Support PostgreSQL Unix sockets when local plaintext is explicitly enabled. The default still requires TLS.
+
+## [0.4.24] - 2026-12-16
+
+- Allow one fresh WebSocket setup for an audio follow-up or ordered prompt when the TLS audit proves a clean close with no application bytes and no turns. A model request still gets one dispatch. The verifier protocol and signed fields stay unchanged.
+
+## [0.4.23] - 2026-12-16
+
+- Support one single-use WebSocket prompt with ordered MPEG attachments, a durable cross-account task check and an independently verifiable summary and reveal. Existing receipt fields and daemon messages retain their wire format.
 
 ## [0.4.21] - 2026-12-15
 

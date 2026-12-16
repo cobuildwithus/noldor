@@ -10369,15 +10369,8 @@ fn codex_input_activity(item: &Value) -> Option<bool> {
         {
             return Some(false);
         }
-        if item["type"] == "message"
-            && item["role"] == "user"
-            && crate::audio_request::user_message_fields(item, true)
-            && let Some([audio, text]) = item["content"].as_array().map(Vec::as_slice)
-            && audio["type"] == "input_audio"
-            && audio.as_object()?.len() == 2
-            && audio["audio_url"].is_string()
-        {
-            return item_activity(text);
+        if crate::audio_request::prompt_parts(item).is_some() {
+            return Some(false);
         }
     }
     item_activity(item)
@@ -15928,6 +15921,24 @@ impl std::ops::Deref for VerifierStore {
 }
 
 impl VerifierStore {
+    fn shared_prompt_store(&self) -> bool {
+        #[cfg(feature = "postgres")]
+        { self.postgres.is_some() }
+        #[cfg(not(feature = "postgres"))]
+        { false }
+    }
+
+    // Normal account registration can happen on warm-up. The independent
+    // global spend can happen only on the one real, authenticated generation.
+    async fn consume_prompt(&self, task: &str) -> Result<bool> {
+        #[cfg(feature = "postgres")]
+        if let Some(store) = &self.postgres {
+            return store.consume_prompt(task).await;
+        }
+        let _ = task;
+        bail!("a shared Postgres store is required for single-use prompts")
+    }
+
     async fn check_ws_admission(
         &self,
         task: &str,
@@ -17167,6 +17178,9 @@ impl SessionSummaryAccumulator {
             },
             policy_verified: self.policy_verified && self.turns_count > 0,
             strict_anti_forcing_ok: self.strict_anti_forcing_ok && self.turns_count > 0,
+            prompt_inputs: self.audio.prompt_inputs(
+                !self.is_reconnect_continuation && !self.warmup_disqualifies_pure_inference,
+            ).cloned(),
             audio_request: self.audio.evidence(
                 !self.is_reconnect_continuation && !self.warmup_disqualifies_pure_inference,
             ).cloned(),
@@ -17218,6 +17232,7 @@ struct FinalizedSummaryState {
     strict_anti_forcing_ok: bool,
     pure_single_user_turn: bool,
     audio_request: Option<crate::audio_request::AudioRequest>,
+    prompt_inputs: Option<crate::audio_request::PromptInputs>,
     all_turns_completed_2xx: bool,
     had_session_abort_or_error: bool,
     chain_verified: bool,
@@ -17725,6 +17740,18 @@ impl std::fmt::Display for WithheldResponse {
     }
 }
 impl std::error::Error for WithheldResponse {}
+
+// Private evidence produced only after a successful close-time audit of an
+// empty response. A transport error or a verifier message alone cannot qualify.
+#[derive(Debug)]
+struct EmptyUpgradeClose;
+
+impl fmt::Display for EmptyUpgradeClose {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("upstream closed before WebSocket upgrade without a response")
+    }
+}
+impl std::error::Error for EmptyUpgradeClose {}
 
 fn ws_turn_error(message: String) -> anyhow::Error {
     if message == CBD_REJECTED {
@@ -19507,7 +19534,7 @@ async fn run_verifier_connection_with_timeouts(
                 max_turn_id = turn_id;
 
                 if let Some(ref tid) = task_id {
-                    if validate_task_id(tid).is_err() {
+                    if validate_task_id(tid).is_err() || tid.starts_with("prompt-v1:") {
                         consecutive_noop_msgs += 1;
                         if let Some(session) = sessions.get_mut(&conn_id) {
                             session.mark_mid_session_pre_send_error(&mut link_last_primary_anchor);
@@ -23680,6 +23707,28 @@ async fn run_verifier_connection_with_timeouts(
                 let is_ws_warmup = session.summary.turns_count == 0
                     && !ws_warmup_completed
                     && is_codex_ws_warmup_request(ws_request);
+                if ws_bound_task_id.as_deref().is_some_and(|t| t.starts_with("prompt-v1:")) {
+                    let valid = crate::audio_request::is_prompt(ws_bound_task_id.as_deref())
+                        && config.enforce_unique_task_nullifier
+                        && config.async_nullifier_store.shared_prompt_store()
+                        && session.ws_state.as_ref().is_some_and(|w| w.account_nullifier_sha384.is_some())
+                        && session.host == "chatgpt.com" && ws_target == "/backend-api/codex/responses"
+                        && session.summary.turns_count == 0
+                        && !session.summary.warmup_disqualifies_pure_inference
+                        && if is_ws_warmup {
+                            !warmup_carries_steering_or_context(ws_request)
+                        } else {
+                            crate::audio_request::prompt_commitment(ws_request).is_some()
+                        };
+                    if !valid {
+                        session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                        send_ctrl(&mut ctrl, &ServerMsg::Error {
+                            conn_id: Some(conn_id),
+                            message: "PRE_SEND_REJECTED POLICY_REJECTED: invalid single-use prompt or store".into(),
+                        }).await?;
+                        continue;
+                    }
+                }
                 // [R8-NS-M10] Enforce `MAX_SUMMARY_TURNS` BEFORE admitting WS turn
                 // `MAX_SUMMARY_TURNS + 1` on a summary-eligible connection (without tainting
                 // already-completed turns) so Verifier never signs an unverifiable summary.
@@ -24228,6 +24277,17 @@ async fn run_verifier_connection_with_timeouts(
                     .get_mut(&conn_id)
                     .expect("active WS session validated above");
 
+                if crate::audio_request::is_prompt(ws_bound_task_id.as_deref())
+                    && (matched_ws_reconnect_entry.is_some() || is_reconnect_continuation
+                        || (!is_ws_warmup && req_prev_resp_id.is_some() && !allow_same_conn_warmup_prev_id))
+                {
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                    send_ctrl(&mut ctrl, &ServerMsg::Error {
+                        conn_id: Some(conn_id),
+                        message: "PRE_SEND_REJECTED POLICY_REJECTED: single-use prompt requires a fresh connection".into(),
+                    }).await?;
+                    continue;
+                }
                 // Atomically burn the WS nullifier on Turn 1 AFTER all pre-send checks pass and
                 // BEFORE encrypting/sending WsClientRecords to upstream (so policy-rejected turns
                 // never burn the user's task nullifier, while concurrent WS Sybils race-safely fail
@@ -24272,6 +24332,18 @@ async fn run_verifier_connection_with_timeouts(
                     }
                 }
 
+                if let Some(task) = ws_bound_task_id.as_deref().filter(|t| crate::audio_request::is_prompt(Some(t)))
+                    && !is_ws_warmup
+                    && (session.registered_task_nullifier.is_none()
+                        || !matches!(config.async_nullifier_store.consume_prompt(task).await, Ok(true)))
+                {
+                    session.close_for_error_and_evict(&mut link_last_primary_anchor);
+                    send_ctrl(&mut ctrl, &ServerMsg::Error {
+                        conn_id: Some(conn_id),
+                        message: "PRE_SEND_REJECTED SYBIL_DUPLICATE: single-use prompt unavailable".into(),
+                    }).await?;
+                    continue;
+                }
                 // [R2-C1 / R2-C2 / R3-H1 / A2-M9 / R10-Pr-M6] Pre-send checks passed: REQUIRE
                 // successful non-expired WS reconnect anchor consumption BEFORE encrypting client
                 // frames, inheriting warmup flags, or sealing `source_cid` (never fall back to the
@@ -26403,6 +26475,7 @@ async fn run_verifier_connection_with_timeouts(
                     zero_retention: config.zero_retention,
                     tool_calls_seen: fin.tool_calls_seen,
                     audio_request: fin.audio_request.take(),
+                    prompt_inputs: fin.prompt_inputs.take(),
                     tools_seen: Some(fin.any_tools_seen),
                     task_id: fin.task_id.take(),
                     account_nullifier_sha384: fin.account_nullifier_sha384.take(),
@@ -27622,6 +27695,18 @@ fn ensure_link_grant(request: LinkOptions, grant: LinkOptions) -> Result<()> {
     Ok(())
 }
 
+// During a paced batch a relay can wait several minutes between turns.
+// Kernel probes preserve idle TCP flows without sending application data
+// or extending the verifier's command and session deadlines.
+const RELAY_TCP_KEEPALIVE: Duration = Duration::from_secs(90);
+
+fn enable_relay_keepalive(stream: &TcpStream) {
+    let params = socket2::TcpKeepalive::new().with_time(RELAY_TCP_KEEPALIVE);
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&params) {
+        tracing::warn!(kind = ?e.kind(), "could not enable TCP keepalive for relay");
+    }
+}
+
 async fn establish_daemon_link(
     requested: LinkOptions,
     verifier_addr: SocketAddr,
@@ -27634,6 +27719,7 @@ async fn establish_daemon_link(
         .map_err(|_| anyhow!("connect to verifier at {verifier_addr} timed out"))?
         .with_context(|| format!("connect to verifier at {verifier_addr}"))?;
     sock.set_nodelay(true)?;
+    enable_relay_keepalive(&sock);
 
     let hs_before = wire_counter.snapshot();
     let counting = buffered_link(sock, wire_counter.clone());
@@ -28143,6 +28229,43 @@ impl RelayDaemon {
         Box::pin(guard.open_ws_session_locked(upgrade_split, pre_send_admitted, on_101_head)).await
     }
 
+    /// Open a follow-up or single-use prompt socket with one fresh TLS handshake if the
+    /// upstream verifiably closed before replying. Other tasks get one attempt.
+    /// The admission guard runs again before sending the new upgrade request.
+    pub async fn open_ws_session_with_setup_recovery<FPre, FResp>(
+        &self,
+        upgrade_split: &SplitRequest,
+        mut pre_send_admitted: FPre,
+        mut on_101_head: FResp,
+    ) -> Result<WsUpgradeResult>
+    where
+        FPre: FnMut() -> Result<()>,
+        FResp: FnMut(&[u8]) -> Result<()>,
+    {
+        let mut guard = self.inner.lock().await;
+        let result = Box::pin(guard.open_ws_session_locked(
+            upgrade_split,
+            &mut pre_send_admitted,
+            &mut on_101_head,
+        ))
+        .await;
+        if result.as_ref().is_err_and(|e| e.is::<EmptyUpgradeClose>())
+            && crate::audio_request::requires_audio_websocket(guard.config.task_id.as_deref())
+            && !guard.any_audit_failed
+            && !guard.daemon_broken
+            && !guard.ferret.is_poisoned()
+        {
+            tracing::warn!("empty audited audio upgrade close, retrying setup once");
+            return Box::pin(guard.open_ws_session_locked(
+                upgrade_split,
+                &mut pre_send_admitted,
+                &mut on_101_head,
+            ))
+            .await;
+        }
+        result
+    }
+
     /// Executes one attested Codex WebSocket turn (`response.create` / `response.append`) on an
     /// active [`WsSessionHandle`], streaming unmasked server WebSocket bytes to `local_writer`
     /// (or holding them until signed in `commit_before_decrypt` mode) and verifying the Dual-PQ receipt.
@@ -28385,14 +28508,22 @@ impl RelayDaemon {
         guard.daemon_broken = true;
         guard.link_generation = guard.link_generation.saturating_add(1);
         if !was_broken {
-            let _ = send_ctrl_with_timeout(
+            // Shutdown is best effort. Report its transport outcome separately
+            // from any signed audit already completed above.
+            let sent = send_ctrl_with_timeout(
                 &mut guard.ctrl,
                 &ClientMsg::Shutdown,
                 Duration::from_secs(2),
             )
             .await;
-            let _ = recv_ctrl_with_timeout::<_, ServerMsg>(&mut guard.ctrl, Duration::from_secs(2))
-                .await;
+            let reply =
+                recv_ctrl_with_timeout::<_, ServerMsg>(&mut guard.ctrl, Duration::from_secs(2))
+                    .await;
+            if sent.is_ok() && matches!(reply, Ok(ServerMsg::Ack)) {
+                tracing::debug!("verifier acknowledged relay shutdown");
+            } else {
+                tracing::debug!("verifier shutdown acknowledgment missing");
+            }
         }
         let _ = timeout(RELAY_CLEANUP_TIMEOUT, guard.ctrl.close()).await;
         if let Some(driver) = guard.mux_driver.take() {
@@ -28503,6 +28634,7 @@ impl SummaryPins {
             || p.all_turns_completed_2xx != expected_all_2xx
             || p.pure_single_user_turn != expected_pure_single_user_turn
             || p.audio_request.as_ref() != expected_audio
+            || p.prompt_inputs.as_ref() != self.audio.prompt_inputs(isolated)
             || p.tools_seen != Some(self.tools_seen)
             || !tool_calls_ok
             || p.models_used != self.models_used
@@ -29765,6 +29897,7 @@ impl RelayDaemonInner {
             }
             return Err(e.into());
         }
+        enable_relay_keepalive(&upstream);
 
         let mut client_random = [0u8; 32];
         let mut session_id = [0u8; 32];
@@ -32267,9 +32400,41 @@ impl RelayDaemonInner {
                         partial_frame_pending,
                     );
                 }
-                Ok(ServerMsg::Error { message, .. }) => {
+                Ok(ServerMsg::Error {
+                    conn_id: cid,
+                    message,
+                }) => {
+                    // No WebSocket frame has been sent. Treat the alert as a
+                    // claim until local TLS replay verifies the exact close_notify
+                    // and an empty application transcript, including any 1xx.
+                    let empty_close = crate::audio_request::requires_audio_websocket(task_id.as_deref())
+                        && cid == Some(conn_id)
+                        && message == "upstream TLS alert during WS 101 upgrade: level=1 desc=0"
+                        && pooled.turns_completed == 0
+                        && !pooled.plaintext_released_to_local
+                        && !pooled.has_buffered_input()
+                        && !upgrade_server_records.is_empty();
+                    if empty_close {
+                        pooled.push_server_audit_batch(ServerAuditBatch {
+                            records: upgrade_server_records,
+                            expected_app_data_sha384: Sha384::digest(b"").into(),
+                            claimed_close_notify: true,
+                        });
+                    }
                     upgrade_audit_guard.disarm();
-                    let _ = self.close_pooled_and_audit(pooled).await;
+                    let report = self.close_pooled_and_audit(pooled).await;
+                    if empty_close
+                        && report?.is_some_and(|r| {
+                            r.conn_id == conn_id
+                                && r.anti_body_tamper_ok
+                                && r.error.is_none()
+                                && r.turns_completed == 0
+                                && r.turns_audited == 0
+                                && r.body_records_audited == 0
+                        })
+                    {
+                        return Err(EmptyUpgradeClose.into());
+                    }
                     bail!("verifier WS 101 upgrade failed: {message}");
                 }
                 Ok(other) => {
@@ -36848,6 +37013,18 @@ mod tests {
     use crate::summary::compute_merkle_root_sha384;
 
     #[tokio::test]
+    async fn relay_keepalive_starts_before_a_long_batch_wait() -> io::Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let stream = TcpStream::connect(listener.local_addr()?).await?;
+        enable_relay_keepalive(&stream);
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive()?);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(socket.tcp_keepalive_time()?, RELAY_TCP_KEEPALIVE);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn upstream_family_fallback_handles_failure_and_stalls() -> io::Result<()> {
         let failed = || async { Err::<u8, _>(io::ErrorKind::ConnectionRefused.into()) };
         let unused = async { panic!("unexpected fallback") };
@@ -39153,6 +39330,14 @@ data: {}
     }
 
     #[test]
+    fn prompt_consumption_requires_durable_shared_store() {
+        let store = VerifierConfig::production(false).async_nullifier_store;
+        assert!(!store.shared_prompt_store());
+        let task = format!("prompt-v1:{}", "9".repeat(64));
+        assert!(futures::executor::block_on(store.consume_prompt(&task)).is_err());
+    }
+
+    #[test]
     fn audio_ws_activity_distinguishes_control_and_output() {
         use serde_json::json;
         let turns = crate::audio_request::tests::continuation_turns();
@@ -39610,6 +39795,11 @@ data: {}
         assert_eq!(codex_input_activity(&catalog), Some(false));
         assert_eq!(item_activity(&catalog), None);
         assert_eq!(codex_input_activity(&request["input"][1]), Some(false));
+        let mut ordered = crate::audio_request::tests::ordered_prompt();
+        let user = &mut ordered["input"][1];
+        assert_eq!(codex_input_activity(user), Some(false));
+        user["tool_calls"] = serde_json::json!([{}]);
+        assert_eq!(codex_input_activity(user), Some(true));
         catalog["tool_calls"] = serde_json::json!([{}]);
         assert_eq!(codex_input_activity(&catalog), Some(true));
         let mut facts = TurnSummaryInput::from(&sample.payload);
@@ -40143,8 +40333,12 @@ data: {}
     async fn upgrade_simulated_ws(
         sock: &mut TcpStream,
     ) -> Result<(ClientKeyMaterial, ClientKeyMaterial, u64, u64)> {
-        use crate::ws::compute_ws_accept_key;
+        simulate_ws_upgrade_reply(sock, None).await
+    }
 
+    async fn simulate_ws_tls_handshake(
+        sock: &mut TcpStream,
+    ) -> Result<crate::tls13::NativeAppSecrets384> {
         sock.set_nodelay(true)?;
         let ch_rec = read_tls_record_opt(sock)
             .await?
@@ -40230,7 +40424,16 @@ data: {}
         if ty != CONTENT_HANDSHAKE || pt.len() != 52 || pt[0] != HS_FINISHED {
             bail!("sim ws upstream: invalid ClientFinished");
         }
+        Ok(native)
+    }
 
+    async fn simulate_ws_upgrade_reply(
+        sock: &mut TcpStream,
+        early_alert: Option<(&[u8], &[u8])>,
+    ) -> Result<(ClientKeyMaterial, ClientKeyMaterial, u64, u64)> {
+        use crate::ws::compute_ws_accept_key;
+
+        let native = simulate_ws_tls_handshake(sock).await?;
         let client_key_mat = ClientKeyMaterial::Aes256 {
             key: native.client_key_0,
             iv: native.client_iv_0,
@@ -40288,6 +40491,23 @@ data: {}
             }
         }
         let ws_key = ws_key.ok_or_else(|| anyhow!("sim ws upstream: missing Sec-WebSocket-Key"))?;
+        if let Some((prefix, alert)) = early_alert {
+            if !prefix.is_empty() {
+                let record = server_key_mat.encrypt_app_record(s_seq, prefix)?;
+                sock.write_all(&record.to_wire()).await?;
+                s_seq += 1;
+            }
+            let record = encrypt_tls13_record_256(
+                &native.server_key_0,
+                &native.server_iv_0,
+                s_seq,
+                CONTENT_ALERT,
+                alert,
+            )?;
+            sock.write_all(&record.to_wire()).await?;
+            sock.flush().await?;
+            return Ok((client_key_mat, server_key_mat, c_seq, s_seq + 1));
+        }
         let accept = compute_ws_accept_key(&ws_key);
 
         // Send 101 Switching Protocols + an immediately coalesced unmasked Pong control frame
@@ -40471,6 +40691,126 @@ data: {}
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn audio_setup_recovery_requires_an_audited_empty_close() -> Result<()> {
+        let jwt = make_test_chatgpt_jwt("user-Simulated1289", "acct-1289", "test", "unit");
+        let split = crate::ws::parse_and_split_ws_upgrade(
+            format!(
+                "GET /backend-api/codex/responses HTTP/1.1\r\n\
+                 Host: 127.0.0.1:8443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+                 Authorization: Bearer {jwt}\r\n\r\n"
+            )
+            .as_bytes(),
+            "chatgpt.com",
+        )?;
+        let key = Arc::new(PqDualKeypair::generate()?);
+        for case in ["recover", "twice", "partial", "fatal", "ordinary", "guard", "prompt", "prompt-partial"] {
+            let upstream = TcpListener::bind("127.0.0.1:0").await?;
+            let verifier = TcpListener::bind("127.0.0.1:0").await?;
+            let task = if case == "ordinary" {
+                "fixture"
+            } else if case.starts_with("prompt") {
+                "prompt-v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            } else {
+                "audio-v4:30122711-2147-4222-abcd-314420000006"
+            };
+            let mut relay = RelayConfig::production(
+                verifier.local_addr()?,
+                Some(key.verifying_key()),
+                "chatgpt.com".into(),
+                443,
+                true,
+                false,
+                true,
+            )
+            .with_commit_before_decrypt(true)
+            .with_task_id(Some(task.into()));
+            relay.skip_webpki_for_sim = true;
+            relay.upstream_dial_override = Some(upstream.local_addr()?);
+            let mut cfg = VerifierConfig::production(false)
+                .with_enforce_unique_task_nullifier(true)
+                .with_require_commit_before_decrypt(true)
+                .with_nullifier_registry(Arc::new(TaskNullifierRegistry::new_in_memory()));
+            cfg.allow_local_sim_no_webpki = true;
+            let signer = key.clone();
+            let server = tokio::spawn(async move {
+                run_verifier_connection(verifier.accept().await?.0, signer, cfg).await
+            });
+            let recovered = matches!(case, "recover" | "prompt");
+            let attempts = if recovered || matches!(case, "twice" | "guard") {
+                2
+            } else {
+                1
+            };
+            let peer = tokio::spawn(async move {
+                for attempt in 1..=attempts {
+                    let mut socket = upstream.accept().await?.0;
+                    if case == "guard" && attempt == 2 {
+                        // No post-handshake ticket here. Racing the client's close
+                        // with a write can reset the socket before we observe EOF.
+                        simulate_ws_tls_handshake(&mut socket).await?;
+                        assert_eq!(socket.read(&mut [0u8; 1]).await?, 0, "upgrade after refusal");
+                        break;
+                    }
+                    let reply = match (case, attempt) {
+                        ("recover" | "prompt", 2) => None,
+                        ("partial" | "prompt-partial", _) => Some((&b"HTTP/1.1 4"[..], &[1, 0][..])),
+                        ("fatal", _) => Some((&b""[..], &[2, 40][..])),
+                        _ => Some((&b""[..], &[1, 0][..])),
+                    };
+                    simulate_ws_upgrade_reply(&mut socket, reply).await?;
+                    assert_eq!(socket.read(&mut [0u8; 1]).await?, 0, "{case}");
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            let relay = RelayDaemon::connect(relay).await?;
+            let (mut admissions, mut heads) = (0, 0);
+            let opened = timeout(
+                Duration::from_secs(25),
+                relay.open_ws_session_with_setup_recovery(
+                    &split,
+                    || {
+                        admissions += 1;
+                        if case == "guard" && admissions == 2 {
+                            bail!("admission refused");
+                        }
+                        Ok(())
+                    },
+                    |_| {
+                        heads += 1;
+                        Ok(())
+                    },
+                ),
+            )
+            .await?;
+            assert_eq!(admissions, attempts, "{case}: {opened:?}");
+            assert_eq!(heads, usize::from(recovered), "{case}");
+            if recovered {
+                let mut ws = opened?.session;
+                relay.close_ws_session_and_audit(&mut ws).await?;
+            } else {
+                let err = opened.unwrap_err();
+                assert_eq!(err.is::<EmptyUpgradeClose>(), case == "twice");
+                if case == "guard" {
+                    assert!(err.to_string().contains("admission refused"));
+                }
+            }
+            timeout(Duration::from_secs(5), peer).await???;
+            let audits = relay.recorded_audits().await;
+            assert_eq!(audits.len(), attempts, "{case}");
+            assert!(audits.iter().all(|a| a.turns_completed == 0));
+            let clean = !matches!(case, "partial" | "prompt-partial" | "fatal" | "ordinary");
+            assert_eq!(audits.iter().all(|a| a.anti_body_tamper_ok), clean, "{case}");
+            if audits.len() == 2 {
+                assert_ne!(audits[0].conn_id, audits[1].conn_id);
+            }
+            assert_eq!(relay.shutdown_and_audit(None).await.is_ok(), clean, "{case}");
+            server.abort();
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -56788,6 +57128,7 @@ data: {}
                             strict_anti_forcing_ok: true,
                             pure_single_user_turn: true,
                             audio_request: None,
+                            prompt_inputs: None,
                             all_turns_completed_2xx: true,
                             had_session_abort_or_error: false,
                             chain_verified: true,

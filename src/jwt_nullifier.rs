@@ -9179,10 +9179,10 @@ mod tests {
         create_private_test_dir(&root)?;
 
         // 1. Exclusive non-blocking sidecar lock (`std::fs::File::try_lock`) rejects concurrent
-        //    acquisition with an explicit contention error until the first handle drops.
+        //    acquisition with an explicit contention error until the first holder unlocks.
         let db_path = root.join("nullifiers.json");
         {
-            let _held = acquire_registry_std_try_lock(&db_path)?;
+            let held = acquire_registry_std_try_lock(&db_path)?;
             assert!(
                 sidecar_lock_path(&db_path).is_file(),
                 "sidecar <db>.lock file must exist while held"
@@ -9193,9 +9193,12 @@ mod tests {
                 format!("{err_contended:#}").contains("already held exclusively"),
                 "unexpected contention error: {err_contended:#}"
             );
+            // Match HeldRegistryFlock. Concurrent tests can fork while the
+            // descriptor is open and keep a drop-only lock alive until exec.
+            held.unlock()?;
         }
 
-        // After drop, re-acquiring succeeds cleanly.
+        // After release, re-acquiring succeeds cleanly.
         {
             let _reacquired = acquire_registry_std_try_lock(&db_path)?;
         }

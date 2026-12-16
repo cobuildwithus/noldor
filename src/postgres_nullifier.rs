@@ -181,11 +181,13 @@ impl PostgresNullifierConfig {
                 .with_no_client_auth();
         let pool = self.build_pool_config();
         let max_idle_age = MAX_PG_IDLE_AGE.max(self.query_timeout.saturating_mul(2));
-        let manager = Manager::from_config(
-            pg_config,
-            MakeRustlsConnect::new(tls),
-            Self::manager_config(),
-        );
+        // The Rustls connector parses a DNS name even for a Unix socket. Only
+        // skip it when build_pg_config has accepted an explicit TLS opt-out.
+        let manager = if pg_config.get_ssl_mode() == SslMode::Disable {
+            Manager::from_config(pg_config, tokio_postgres::NoTls, Self::manager_config())
+        } else {
+            Manager::from_config(pg_config, MakeRustlsConnect::new(tls), Self::manager_config())
+        };
         Pool::builder(manager)
             .config(pool)
             .runtime(Runtime::Tokio1)
@@ -217,6 +219,10 @@ CREATE TABLE IF NOT EXISTS public.noldor_nullifiers (
     account_nullifier BYTEA NOT NULL CHECK (pg_catalog.octet_length(account_nullifier) = 48),
     created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     PRIMARY KEY (domain_id, task_id, account_nullifier)
+);
+CREATE TABLE IF NOT EXISTS public.noldor_prompt_spends (
+    task_id TEXT COLLATE "C" PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
 );
 CREATE TABLE IF NOT EXISTS public.noldor_account_quotas (
     domain_id BYTEA NOT NULL REFERENCES public.noldor_epochs(domain_id),
@@ -708,10 +714,12 @@ impl PostgresNullifierStore {
                 verify_permanent_table(&tx, "noldor_epochs"),
                 verify_permanent_table(&tx, "noldor_nullifiers"),
                 verify_permanent_table(&tx, "noldor_account_quotas"),
+                verify_permanent_table(&tx, "noldor_prompt_spends"),
             )?;
             tokio::try_join!(
                 biased;
                 verify_unique_index(&tx, "noldor_epochs", &["epoch"]),
+                verify_unique_index(&tx, "noldor_prompt_spends", &["task_id"]),
                 verify_unique_index(&tx, "noldor_epochs", &["domain_id"]),
                 verify_unique_index(
                     &tx,
@@ -764,6 +772,32 @@ impl PostgresNullifierStore {
             max_account_tasks: cfg.max_account_tasks,
             query_timeout: cfg.query_timeout,
         })
+    }
+
+    /// Unique across accounts, epochs and verifier instances. An ambiguous
+    /// commit never authorizes a send and is never retried or refunded.
+    pub(crate) async fn consume_prompt(&self, task: &str) -> Result<bool> {
+        ensure!(crate::audio_request::is_prompt(Some(task)), "invalid single-use task");
+        let deadline = Instant::now() + self.query_timeout;
+        let (mut guard, _) = self
+            .checkout_client(deadline, self.query_timeout, "prompt connection timed out")
+            .await?;
+        let inserted = timeout_at(deadline, async {
+            let tx = guard.client_mut().transaction().await?;
+            tx.batch_execute(&set_local_statement_timeout_sql(
+                deadline.saturating_duration_since(Instant::now()),
+            )).await?;
+            ensure_durable_synchronous_commit(&tx).await?;
+            let rows = tx.query_typed(
+                "INSERT INTO public.noldor_prompt_spends(task_id) VALUES ($1) \
+                 ON CONFLICT (task_id) DO NOTHING RETURNING 1",
+                &[(&task, Type::TEXT)],
+            ).await?;
+            tx.commit().await?;
+            Ok::<_, anyhow::Error>(rows.len() == 1)
+        }).await.context("prompt commitment timed out")??;
+        guard.mark_reusable();
+        Ok(inserted)
     }
 
     pub(crate) async fn check_ws_admission(
@@ -1149,6 +1183,37 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fleet_postgres_explicit_plaintext_reaches_unix_socket() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pg-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join(".s.PGSQL.5432");
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let mut cfg = config(&format!(
+            "postgres://fixture@/fixture?host={}&sslmode=disable",
+            dir.display()
+        ));
+        cfg.allow_insecure_tls = true;
+        let pool = cfg.pool()?;
+        let peer = async {
+            let (mut socket, _) = listener.accept().await?;
+            let _len = socket.read_u32().await?;
+            socket.read_u32().await
+        };
+        let startup = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                result = peer => Ok(result?),
+                _ = pool.get() => Err(anyhow!("connection ended before startup")),
+            }
+        })
+        .await;
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        assert_eq!(startup??, 3 << 16, "Postgres protocol 3.0");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn fleet_postgres_refuses_plaintext_fallback() -> Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1266,6 +1331,18 @@ mod tests {
         a.health_check().await?;
         b.verify_binding(&binding).await?;
         let write = |i| if i % 2 == 0 { &a } else { &b };
+        let prompt = format!("prompt-v1:{}", &digest[..64]);
+        let simultaneous = futures::future::try_join_all(
+            (0..24).map(|i| write(i).consume_prompt(&prompt)),
+        ).await?;
+        assert_eq!(simultaneous.iter().filter(|&&ok| ok).count(), 1);
+        let next = format!("{epoch}-next");
+        let next_digest = hex::encode(Sha384::digest(next.as_bytes()));
+        let rotated = PostgresNullifierStore::connect_and_verify(
+            make_cfg(), cluster(&next, &next_digest),
+        ).await?;
+        assert!(!rotated.consume_prompt(&prompt).await?);
+        assert!(rotated.consume_prompt("prompt-v1:bad").await.is_err());
         let races = futures::future::try_join_all(
             (0..24).map(|i| write(i).check_and_record("First", &digest, Some(&digest))),
         )
@@ -1341,6 +1418,7 @@ mod tests {
         assert!(SCHEMA.contains("CREATE TABLE IF NOT EXISTS public.noldor_nullifiers"));
         assert!(SCHEMA.contains("REFERENCES public.noldor_epochs(domain_id)"));
         assert!(SCHEMA.contains("CREATE TABLE IF NOT EXISTS public.noldor_account_quotas"));
+        assert!(SCHEMA.contains("CREATE TABLE IF NOT EXISTS public.noldor_prompt_spends"));
         assert!(SCHEMA.contains("CREATE OR REPLACE FUNCTION public.noldor_check_and_record("));
         assert!(SCHEMA.contains("SET search_path = pg_catalog, public"));
         assert!(SCHEMA.contains("INSERT INTO public.noldor_nullifiers"));
@@ -1862,21 +1940,21 @@ mod tests {
                                 // failing result, never reply to the last outstanding read.
                                 let results: &[u8] = if q == VERIFY_TABLE_PERSISTENCE_SQL {
                                     persistence_queries += 1;
-                                    if persistence_queries < 3 {
+                                    if persistence_queries < 4 {
                                         continue;
                                     }
                                     if fail_on_persistence {
                                         &[1, 0]
                                     } else {
-                                        &[1, 1, 1]
+                                        &[1, 1, 1, 1]
                                     }
                                 } else if q == VERIFY_UNIQUE_INDEX_SQL {
                                     assert!(!fail_on_persistence);
                                     unique_queries += 1;
-                                    if unique_queries < 4 {
+                                    if unique_queries < 5 {
                                         continue;
                                     }
-                                    &[1, 1, 0]
+                                    &[1, 1, 1, 0]
                                 } else {
                                     panic!("unexpected query before all schema checks passed");
                                 };
@@ -1899,12 +1977,12 @@ mod tests {
                 .err()
                 .expect("unlogged table or deferrable unique index MUST fail startup");
             let (p_cnt, u_cnt) = server.await.unwrap();
-            assert_eq!(p_cnt, 3, "must pipeline all three table checks");
+            assert_eq!(p_cnt, 4, "must pipeline all four table checks");
             let expected = if fail_on_persistence {
                 assert_eq!(u_cnt, 0);
                 "relpersistence='p'"
             } else {
-                assert_eq!(u_cnt, 4, "must pipeline all four index checks");
+                assert_eq!(u_cnt, 5, "must pipeline all five index checks");
                 "immediate"
             };
             let message = format!("{err:#}");

@@ -52,12 +52,92 @@ pub struct AudioContinuation {
     pub prompt_sha384: String,
 }
 
+/// Ordered file commitments for a single, task-scoped WebSocket generation.
+/// Field order is part of the signed canonical JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptInputs {
+    pub context_sha384: String,
+    pub attachments: Vec<PromptAttachment>,
+    pub single_use: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptAttachment {
+    pub media_type: String,
+    pub sha384: String,
+    pub bytes: u64,
+}
+
+pub fn is_prompt(task: Option<&str>) -> bool {
+    task.and_then(|s| s.strip_prefix("prompt-v1:")).is_some_and(|id| {
+        id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+pub(crate) fn prompt_parts(user: &Value) -> Option<(&[Value], &str)> {
+    if user["role"] != "user" || user["type"] != "message" || !user_message_fields(user) {
+        return None;
+    }
+    let (text, parts) = user.get("content")?.as_array()?.split_last()?;
+    if !(1..=2).contains(&parts.len()) || text["type"] != "input_text" || text.as_object()?.len() != 2 {
+        return None;
+    }
+    for part in parts {
+        if part["type"] != "input_audio" || part.as_object()?.len() != 2
+            || part["audio_url"].as_str()?.strip_prefix("data:audio/mpeg;base64,")?.is_empty()
+        {
+            return None;
+        }
+    }
+    let question = text["text"].as_str()?;
+    (!question.trim().is_empty()).then_some((parts, question))
+}
+
+pub(crate) fn prompt_commitment(body: &Value) -> Option<(PromptInputs, &str)> {
+    if body["type"] != "response.create" || body.get("generate").is_some()
+        || ["conversation", "request", "messages", "prompt", "contents"].iter().any(|k| body.get(k).is_some())
+    {
+        return None;
+    }
+    let (user, prefix) = body.get("input")?.as_array()?.split_last()?;
+    for item in prefix {
+        if item["role"] != "developer" || !matches!(item["type"].as_str(), Some("message" | "additional_tools")) {
+            return None;
+        }
+    }
+    let (parts, question) = prompt_parts(user)?;
+    let mut attachments = Vec::with_capacity(parts.len());
+    for part in parts {
+        let encoded = part["audio_url"].as_str()?.strip_prefix("data:audio/mpeg;base64,")?;
+        let (sha384, bytes) = audio_details(encoded)?;
+        attachments.push(PromptAttachment { media_type: "audio/mpeg".into(), sha384, bytes });
+    }
+    let context_sha384 = template_digest(body, prefix, user, Template::WebSocket)?;
+    Some((PromptInputs { context_sha384, attachments, single_use: true }, question))
+}
+
+pub(crate) fn prompt_reveal(line: &str, request: &Value, inputs: &PromptInputs, question: &str) -> bool {
+    line == WS_ENDPOINT && prompt_commitment(request)
+        .is_some_and(|(actual, text)| &actual == inputs && digest(text) == question)
+}
+
 fn digest(text: &str) -> String {
     hex::encode(sha384_bytes(text.as_bytes()))
 }
 
+pub fn is_isolated(task: Option<&str>) -> bool {
+    task.is_some_and(|id| id.starts_with("audio-v1:"))
+}
+
 pub fn is_handoff(task: Option<&str>) -> bool {
     task.is_some_and(|id| id.starts_with("audio-v2:"))
+}
+
+/// These tasks must use one WebSocket for the entire model exchange.
+pub fn requires_audio_websocket(task: Option<&str>) -> bool {
+    is_follow_up(task) || is_prompt(task)
 }
 
 pub fn is_follow_up(task: Option<&str>) -> bool {
@@ -109,13 +189,21 @@ fn normalize_metadata(metadata: &mut Value) -> Option<()> {
 
 const MESSAGE_META: &str = "internal_chat_message_metadata_passthrough";
 
+fn message_stamp(meta: &Value) -> bool {
+    meta["turn_id"].as_str().is_some_and(uuid) && meta["create_time"].is_number()
+}
+
 // New Codex clients describe the source of each content block. Accept only
 // user-origin blocks in their original order, with no other metadata.
-fn user_provenance(meta: &Value, audio: bool) -> bool {
-    let kinds: &[&str] = if audio { &["user.audio", "user.text"] } else { &["user.text"] };
+fn user_provenance(meta: &Value, user: &Value) -> bool {
+    let kinds: &[&str] = match user["content"].as_array().map(Vec::len) {
+        Some(1) => &["user.text"],
+        Some(2) => &["user.audio", "user.text"],
+        Some(3) => &["user.audio", "user.audio", "user.text"],
+        _ => return false,
+    };
     meta.as_object().is_some_and(|m| m.len() == 4)
-        && meta["turn_id"].as_str().is_some_and(uuid)
-        && meta["create_time"].is_number()
+        && message_stamp(meta)
         && meta["content_item_kinds"].as_array().is_some_and(|v| v == kinds)
         && meta["content_item_metadata"].as_array().is_some_and(|items| {
             items.len() == kinds.len() && items.iter().all(|entry| {
@@ -126,10 +214,10 @@ fn user_provenance(meta: &Value, audio: bool) -> bool {
         })
 }
 
-pub(crate) fn user_message_fields(user: &Value, audio: bool) -> bool {
+fn user_message_fields(user: &Value) -> bool {
     user.as_object().is_some_and(|m| m.iter().all(|(k, v)| match k.as_str() {
         "id" | "role" | "type" | "content" => true,
-        MESSAGE_META => user_provenance(v, audio),
+        MESSAGE_META => user_provenance(v, user),
         _ => false,
     }))
 }
@@ -170,13 +258,22 @@ pub(crate) fn commitment(
     line: &str,
     request: Option<&Value>,
 ) -> Option<AudioRequest> {
-    if !task?.starts_with("audio-v1:") || host != "chatgpt.com" || line != ENDPOINT {
+    isolated_commitment(task, host, line, request?, Template::Http)
+}
+
+fn isolated_commitment(
+    task: Option<&str>,
+    host: &str,
+    line: &str,
+    body: &Value,
+    template: Template,
+) -> Option<AudioRequest> {
+    if !is_isolated(task) || host != "chatgpt.com" || line != ENDPOINT {
         return None;
     }
-    let body = request?;
     let (user, prefix, encoded) = isolated_input(body)?;
     Some(AudioRequest {
-        context_sha384: template_digest(body, prefix, user, Template::Isolated)?,
+        context_sha384: template_digest(body, prefix, user, template)?,
         audio_sha384: audio_digest(encoded)?,
         handoff: None,
     })
@@ -187,11 +284,16 @@ pub(crate) fn commitment(
 const AUDIO_BLOCK: usize = 16 * 1024;
 
 fn audio_digest(encoded: &str) -> Option<String> {
+    Some(audio_details(encoded)?.0)
+}
+
+fn audio_details(encoded: &str) -> Option<(String, u64)> {
     if encoded.is_empty() || !encoded.len().is_multiple_of(4) {
         return None;
     }
     let mut bytes = Zeroizing::new(vec![0_u8; AUDIO_BLOCK / 4 * 3]);
     let mut hash = Sha384::new();
+    let mut size = 0u64;
     let mut blocks = encoded.as_bytes().chunks(AUDIO_BLOCK).peekable();
     while let Some(block) = blocks.next() {
         let engine = if blocks.peek().is_some() {
@@ -201,16 +303,17 @@ fn audio_digest(encoded: &str) -> Option<String> {
         };
         let len = engine.decode_slice(block, &mut bytes).ok()?;
         hash.update(&bytes[..len]);
+        size += len as u64;
     }
-    Some(hex::encode(hash.finalize()))
+    Some((hex::encode(hash.finalize()), size))
 }
 
 // Both handoff requests must project to the same audio template. The user
 // blocks have strictly checked shapes and their text is committed separately.
 // Only copy the envelope, never the base64 input.
 enum Template {
-    Isolated,
-    Handoff,
+    LegacyIsolated,
+    Http,
     WebSocket,
 }
 
@@ -229,24 +332,33 @@ fn template_digest(body: &Value, prefix: &[Value], user: &Value, template: Templ
         .filter(|(k, _)| *k != "content")
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    // A handoff compares a text turn with an audio turn. The exact
-    // provenance has already been checked against each block. Keep a
-    // marker for its presence. Preserve legacy single-turn digests.
-    if !matches!(template, Template::Isolated)
+    // A handoff compares text and audio turns. Keep a presence marker
+    // only after validating every user block. Codex also stamps developer
+    // messages on each run. Preserve their content and provenance verbatim.
+    if !matches!(template, Template::LegacyIsolated)
         && let Some(meta) = last.get_mut(MESSAGE_META)
     {
-        if !user_provenance(meta, user["content"].as_array()?.len() == 2) {
+        if !user_provenance(meta, user) {
             return None;
         }
         *meta = Value::Null;
+        for item in &mut items {
+            if item["role"] == "developer" && item["type"] == "message"
+                && let Some(m) = item.get_mut(MESSAGE_META)
+            {
+                if !message_stamp(m) {
+                    return None;
+                }
+                m["turn_id"] = Value::Null;
+                m["create_time"] = Value::Null;
+            }
+        }
     }
-    last.insert(
-        "content".into(),
-        Value::Array(vec![
-            serde_json::json!({"type":"input_audio"}),
-            serde_json::json!({"type":"input_text"}),
-        ]),
-    );
+    // The text-only opening must match a single clip. Ordered prompts retain each slot.
+    let files = user["content"].as_array()?.len().checked_sub(1)?.max(1);
+    let mut markers = vec![serde_json::json!({"type":"input_audio"}); files];
+    markers.push(serde_json::json!({"type":"input_text"}));
+    last.insert("content".into(), Value::Array(markers));
     items.push(Value::Object(last));
     for item in &mut items {
         if let Some(id) = item.get_mut("id") {
@@ -302,7 +414,7 @@ pub(crate) fn opening_text(user: &Value) -> Option<&str> {
     let text = block.get("text")?.as_str()?;
     (user["role"] == "user"
         && user["type"] == "message"
-        && user_message_fields(user, false)
+        && user_message_fields(user)
         && block["type"] == "input_text"
         && block.as_object()?.len() == 2
         && !text.trim().is_empty())
@@ -326,11 +438,19 @@ fn reply_text(reply: &Value) -> Option<&str> {
     };
     let text = block.get("text")?.as_str()?;
     let id = reply.get("id")?.as_str()?.strip_prefix("msg_")?;
+    // Codex labels its own replayed text "unknown". Only the signed first
+    // answer digest can authenticate that text, never this transport stamp.
+    let fields = match reply.get(MESSAGE_META) {
+        None => 6,
+        Some(meta) if meta.as_object()?.len() == 3 && message_stamp(meta)
+            && meta["content_item_kinds"].as_array()?.as_slice() == ["unknown"] => 7,
+        _ => return None,
+    };
     (reply["type"] == "message"
         && reply["role"] == "assistant"
         && reply["status"] == "completed"
         && reply["phase"] == "final_answer"
-        && reply.as_object()?.len() == 6
+        && reply.as_object()?.len() == fields
         && (1..=128).contains(&id.len())
         && id
             .bytes()
@@ -363,7 +483,7 @@ impl Opening {
     fn from_request(body: &Value, items: &[Value], answer: &str) -> Option<Self> {
         let (prefix, user, text) = opening(items)?;
         Some(Self {
-            context: template_digest(body, prefix, user, Template::Handoff)?,
+            context: template_digest(body, prefix, user, Template::Http)?,
             prompt: digest(text),
             answer: answer.to_owned(),
         })
@@ -376,7 +496,7 @@ impl Opening {
         let encoded = encoded_audio(user)?;
         let replay = Self::from_request(body, start, &digest(reply_text(reply)?))?;
         let (prefix, _, _) = opening(start)?;
-        if &replay != self || template_digest(body, prefix, user, Template::Handoff)? != self.context {
+        if &replay != self || template_digest(body, prefix, user, Template::Http)? != self.context {
             return None;
         }
         Some(AudioRequest {
@@ -423,11 +543,12 @@ pub struct FollowUpGuard {
     next: usize,
     warmed: bool,
     continuation: bool,
+    prompt: bool,
 }
 
 impl FollowUpGuard {
     pub fn for_task(task: Option<&str>) -> Self {
-        Self { continuation: has_continuation(task), ..Self::default() }
+        Self { continuation: has_continuation(task), prompt: is_prompt(task), ..Self::default() }
     }
 
     pub fn accept(&mut self, bytes: &[u8]) -> bool {
@@ -436,6 +557,13 @@ impl FollowUpGuard {
         };
         if self.next == 0 && !self.warmed && crate::policy::is_codex_ws_warmup_request(&request) {
             self.warmed = true;
+            return true;
+        }
+        if self.prompt {
+            if self.next != 0 || prompt_commitment(&request).is_none() {
+                return false;
+            }
+            self.next += 1;
             return true;
         }
         if (self.next == 3 && !self.continuation) || ws_input(self.next, &request).is_none() {
@@ -459,6 +587,7 @@ pub(crate) struct AudioSession {
     opening: Option<Opening>,
     ws: Option<WsProgress>,
     evidence: Option<AudioRequest>,
+    prompt: Option<PromptInputs>,
 }
 
 impl AudioSession {
@@ -527,6 +656,13 @@ impl AudioSession {
         answer: &str,
     ) {
         self.evidence = None;
+        self.prompt = None;
+        if is_prompt(task) {
+            if index == 0 && host == "chatgpt.com" && line == WS_ENDPOINT {
+                self.prompt = body.and_then(prompt_commitment).map(|p| p.0);
+            }
+            return;
+        }
         let prior = self.opening.take();
         if is_follow_up(task) {
             if let Some(body) = body.filter(|_| host == "chatgpt.com" && line == WS_ENDPOINT) {
@@ -557,12 +693,34 @@ impl AudioSession {
         }
     }
 
+    pub(crate) fn prompt_inputs(&self, fresh: bool) -> Option<&PromptInputs> {
+        self.prompt.as_ref().filter(|_| fresh)
+    }
+
     pub(crate) fn evidence(&self, fresh: bool) -> Option<&AudioRequest> {
         self.evidence.as_ref().filter(|_| fresh)
     }
 }
 
 impl AudioRequest {
+    pub(crate) fn matches_isolated_turn(
+        &self,
+        task: Option<&str>,
+        host: &str,
+        line: &str,
+        body: &Value,
+        question: &str,
+    ) -> bool {
+        // Before 0.4.25 an isolated turn signed the entire metadata object.
+        // Permit that exact digest on replay only, never for new commitments.
+        body["input"].as_array().and_then(|items| items.last())
+            .and_then(|item| item["content"][1]["text"].as_str())
+            .is_some_and(|text| digest(text) == question)
+            && [Template::Http, Template::LegacyIsolated].into_iter().any(|template| {
+                isolated_commitment(task, host, line, body, template).as_ref() == Some(self)
+            })
+    }
+
     // A selective reveal can contain either turn or both, in any order.
     pub(crate) fn matches_handoff_turn(
         &self,
@@ -643,6 +801,79 @@ pub(crate) mod tests {
         })
     }
 
+    pub(crate) fn ordered_prompt() -> Value {
+        let mut req = example();
+        req["type"] = json!("response.create");
+        let content = req["input"][1]["content"].as_array_mut().unwrap();
+        content.insert(1, json!({"type":"input_audio","audio_url":"data:audio/mpeg;base64,YmVsbA=="}));
+        req
+    }
+
+    #[test]
+    fn ordered_prompt_checks_the_origin_of_both_clips() {
+        let mut req = ordered_prompt();
+        let user = &mut req["input"][1];
+        user[MESSAGE_META] = json!({
+            "turn_id":"14000000-0000-0000-0000-000000000110",
+            "create_time":12.5,
+            "content_item_kinds":["user.audio","user.audio","user.text"],
+            "content_item_metadata":vec![json!({"provenance":{"type":"user"}}); 3],
+        });
+        let (inputs, _) = prompt_commitment(&req).unwrap();
+        assert_eq!(inputs.attachments.len(), 2);
+        req["input"][1][MESSAGE_META]["content_item_metadata"][1]["provenance"]["type"] = json!("tool");
+        assert!(prompt_commitment(&req).is_none());
+    }
+
+    #[test]
+    fn prompt_binds_only_one_ordered_turn() {
+        let task = format!("prompt-v1:{}", "a".repeat(64));
+        assert!(is_prompt(Some(&task)));
+        assert!(!is_prompt(Some(&task.to_uppercase())));
+        assert!(!is_prompt(Some(&task[1..])));
+        let mut req = ordered_prompt();
+        let (original, text) = prompt_commitment(&req).unwrap();
+        assert_eq!(text, "Classify this sample.");
+        assert_eq!(original.attachments[0].bytes, 7);
+        assert_eq!(original.attachments[1].bytes, 4);
+        assert_eq!(original.attachments[1].sha384, digest("bell"));
+        let mut session = AudioSession::default();
+        session.record(0, Some(&task), "chatgpt.com", WS_ENDPOINT, Some(&req), "");
+        assert_eq!(session.prompt_inputs(true), Some(&original));
+        assert!(session.evidence(true).is_none());
+        assert!(session.prompt_inputs(false).is_none());
+        session.record(1, Some(&task), "chatgpt.com", WS_ENDPOINT, Some(&req), "");
+        assert!(session.prompt_inputs(true).is_none());
+        let mut guard = FollowUpGuard::for_task(Some(&task));
+        let warmup = br#"{"type":"response.create","generate":false,"input":[]}"#;
+        assert!(guard.accept(warmup));
+        assert!(!guard.accept(warmup));
+        assert!(guard.accept(req.to_string().as_bytes()));
+        assert!(!guard.accept(req.to_string().as_bytes()));
+        req["input"][1]["content"].as_array_mut().unwrap().swap(0, 1);
+        let swapped = prompt_commitment(&req).unwrap().0;
+        assert_eq!(original.context_sha384, swapped.context_sha384);
+        assert_ne!(original.attachments, swapped.attachments);
+        req["input"][1]["content"].as_array_mut().unwrap().remove(0);
+        assert_ne!(original.context_sha384, prompt_commitment(&req).unwrap().0.context_sha384);
+        for bad in ["", "data:audio/mpeg;base64,QQ!=", "data:audio/wav;base64,QQ=="] {
+            req["input"][1]["content"][0]["audio_url"] = json!(bad);
+            assert!(prompt_commitment(&req).is_none());
+        }
+        for extra in ["conversation", "request", "generate", "messages"] {
+            let mut bad = ordered_prompt();
+            bad[extra] = json!({});
+            assert!(prompt_commitment(&bad).is_none());
+        }
+        let mut bad = ordered_prompt();
+        bad["input"][0]["role"] = json!("assistant");
+        assert!(prompt_commitment(&bad).is_none());
+        let mut bad = ordered_prompt();
+        let parts = bad["input"][1]["content"].as_array_mut().unwrap();
+        parts.insert(0, parts[0].clone());
+        assert!(prompt_commitment(&bad).is_none());
+    }
+
     pub(crate) fn pair() -> (Value, Value) {
         let mut first = example();
         first["input"][1]["content"] = json!([{"type":"input_text","text":"Choose a pattern."}]);
@@ -695,8 +926,8 @@ pub(crate) mod tests {
         }
         assert!(session.evidence(true).is_some());
         let clip = &turns[1]["input"][0];
-        assert!(user_message_fields(clip, true));
-        assert!(!user_message_fields(clip, false));
+        assert!(prompt_parts(clip).is_some());
+        assert!(opening_text(clip).is_none());
         for (path, change) in [
             ("/turn_id", json!("not-an-id")),
             ("/create_time", json!({})),
@@ -707,11 +938,11 @@ pub(crate) mod tests {
         ] {
             let mut changed = clip.clone();
             *changed[MESSAGE_META].pointer_mut(path).unwrap() = change;
-            assert!(!user_message_fields(&changed, true), "{path}");
+            assert!(prompt_parts(&changed).is_none(), "{path}");
         }
         let mut added = clip.clone();
         added[MESSAGE_META]["tool_calls"] = json!([]);
-        assert!(!user_message_fields(&added, true));
+        assert!(prompt_parts(&added).is_none());
     }
 
     #[test]
@@ -845,6 +1076,27 @@ pub(crate) mod tests {
             s.evidence(true).cloned()
         };
         assert!(check(&second, &first).is_none());
+
+        let mut stamped = second.clone();
+        stamped["input"][2][MESSAGE_META] = json!({
+            "turn_id": "cccccccc-aaaa-4fff-9ddd-afbafcdaecbf",
+            "create_time": 42.75,
+            "content_item_kinds": ["unknown"],
+        });
+        assert_eq!(check(&first, &stamped).as_ref(), Some(&signed));
+        for (field, value) in [
+            ("turn_id", json!("invalid")),
+            ("create_time", json!(null)),
+            ("content_item_kinds", json!(["user.text"])),
+            ("content_item_kinds", json!(["unknown", "unknown"])),
+            ("content_item_metadata", json!([])),
+        ] {
+            let mut altered = stamped.clone();
+            altered["input"][2][MESSAGE_META][field] = value;
+            assert!(check(&first, &altered).is_none());
+        }
+        stamped["input"][2]["content"][0]["text"] = json!("Alternate sample");
+        assert!(check(&first, &stamped).is_none());
         for i in 0..=4 {
             let mut changed = second.clone();
             changed["input"]
@@ -983,6 +1235,51 @@ pub(crate) mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn typed_context_is_stable_and_replays_existing_isolated_receipts() {
+        let mut body = example();
+        let stamp = |body: &mut Value, n: u8| {
+            let id = format!("00000000-0000-4000-8000-{n:012}");
+            body["input"][0][MESSAGE_META] = json!({
+                "turn_id":id, "create_time":n,
+                "content_item_kinds":["fixture.setting"],
+                "content_item_metadata":[{"provenance":{"type":"fixture"}}],
+            });
+            body["input"][1][MESSAGE_META] = json!({
+                "turn_id":id, "create_time":n,
+                "content_item_kinds":["user.audio","user.text"],
+                "content_item_metadata":vec![json!({"provenance":{"type":"user"}}); 2],
+            });
+        };
+        stamp(&mut body, 1);
+        let task = Some("audio-v1:fixture");
+        let legacy = isolated_commitment(task, "chatgpt.com", ENDPOINT, &body, Template::LegacyIsolated).unwrap();
+        let current = proof(&body).unwrap();
+        let question = digest(body["input"][1]["content"][1]["text"].as_str().unwrap());
+        let verifies = |audio: &AudioRequest, req: &Value| {
+            audio.matches_isolated_turn(task, "chatgpt.com", ENDPOINT, req, &question)
+        };
+        assert_ne!(current, legacy);
+        assert!(verifies(&legacy, &body));
+        stamp(&mut body, 2);
+        assert_eq!(proof(&body).unwrap(), current);
+        assert!(verifies(&current, &body));
+        assert!(!verifies(&legacy, &body));
+        for (key, value) in [
+            ("turn_id", json!("x")),
+            ("create_time", json!("tomorrow")),
+            ("content_item_kinds", json!(["other"])),
+            ("content_item_metadata", json!([])),
+            ("extra", json!(false)),
+        ] {
+            let mut changed = body.clone();
+            changed["input"][0][MESSAGE_META][key] = value;
+            assert!(!verifies(&current, &changed));
+        }
+        body["input"][0]["content"][0]["text"] = json!("A fresh instruction.");
+        assert!(!verifies(&current, &body));
     }
 
     #[test]
