@@ -3968,24 +3968,19 @@ fn verify_turns_against_summary(
                     bail!("revealed turn #{idx} does not match the signed audio handoff");
                 }
             } else if let Some(expected) = &summary.payload.audio_request {
-                let actual = crate::audio_request::commitment(
+                if !expected.matches_isolated_turn(
                     summary.payload.task_id.as_deref(),
                     &summary.payload.host,
                     &turn.leaf.request_line,
-                    Some(&request),
-                );
-                if actual.as_ref() != Some(expected)
-                    || request["input"].as_array().and_then(|items| items.last())
-                        .and_then(|item| item["content"][1]["text"].as_str())
-                        .map(|text| hex::encode(sha384_bytes(text.as_bytes())))
-                        .as_ref() != Some(&summary.payload.initial_prompt_sha384)
-                {
+                    &request,
+                    &summary.payload.initial_prompt_sha384,
+                ) {
                     bail!("revealed turn #{idx} does not match the signed audio request");
                 }
             }
             if summary.payload.tool_calls_seen == Some(false)
-                && crate::protocol::observed_tool_activity_for_task(
-                    summary.payload.task_id.as_deref(),
+                && crate::protocol::observed_tool_activity_for_stream(
+                    crate::protocol::ToolTransport::for_request(&summary.payload.host, &turn.leaf.request_line),
                     Some(&request),
                     &resp_bytes,
                     crate::policy::ResponseBodyFraming::Auto,

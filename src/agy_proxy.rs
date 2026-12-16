@@ -364,6 +364,7 @@ impl AgyLoopbackProxy {
                 credential_recorder,
                 direct_request_validator,
                 route1_idle_read_timeout: ROUTE1_IDLE_READ_TIMEOUT,
+                relay_response_timeout: crate::sandbox::VERIFIED_RESPONSE_TIMEOUT,
                 route1_client_write_timeout: ROUTE1_CLIENT_WRITE_TIMEOUT,
                 conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
                 reject_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTS)),
@@ -1769,6 +1770,7 @@ struct ProxyState {
     credential_recorder: Option<CredentialHeadRecorder>,
     direct_request_validator: Option<DirectRequestValidator>,
     route1_idle_read_timeout: Duration,
+    relay_response_timeout: Duration,
     route1_client_write_timeout: Duration,
     conn_limit: Arc<Semaphore>,
     reject_limit: Arc<Semaphore>,
@@ -3682,7 +3684,7 @@ where
         tls_client,
         method,
         downstream_keep_alive_allowed,
-        Some(DIRECT_UPSTREAM_READ_TIMEOUT),
+        ResponseReadTimeouts::uniform(DIRECT_UPSTREAM_READ_TIMEOUT),
         state.route1_client_write_timeout,
         shutdown_rx,
         state.credential_recorder.as_ref(),
@@ -3759,7 +3761,11 @@ where
         tls_client,
         method,
         downstream_keep_alive_allowed,
-        Some(state.route1_idle_read_timeout),
+        // A committed generation is active even while the relay withholds it.
+        ResponseReadTimeouts {
+            first_byte: state.relay_response_timeout,
+            idle: state.route1_idle_read_timeout,
+        },
         state.route1_client_write_timeout,
         shutdown_rx,
         state.credential_recorder.as_ref(),
@@ -4198,7 +4204,7 @@ where
                     tls_client,
                     "GET",
                     downstream_keep_alive_allowed,
-                    Some(state.route1_idle_read_timeout),
+                    ResponseReadTimeouts::uniform(state.route1_idle_read_timeout),
                     state.route1_client_write_timeout,
                     shutdown_rx,
                     state.credential_recorder.as_ref(),
@@ -4592,7 +4598,7 @@ async fn forward_http_response_streaming<U, C>(
     upstream: &mut U,
     client: &mut C,
     request_method: &str,
-    read_timeout: Option<Duration>,
+    read_timeout: Duration,
     client_write_timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> std::result::Result<Option<StreamResponseOutcome>, StreamForwardError>
@@ -4618,7 +4624,7 @@ async fn forward_http_response_streaming_with_keep_alive<U, C>(
     client: &mut C,
     request_method: &str,
     downstream_keep_alive_allowed: bool,
-    read_timeout: Option<Duration>,
+    read_timeout: Duration,
     client_write_timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> std::result::Result<Option<StreamResponseOutcome>, StreamForwardError>
@@ -4631,7 +4637,7 @@ where
         client,
         request_method,
         downstream_keep_alive_allowed,
-        read_timeout,
+        ResponseReadTimeouts::uniform(read_timeout),
         client_write_timeout,
         shutdown_rx,
         None,
@@ -4746,13 +4752,27 @@ fn flush_interrupted_response_credentials(
     first_rec_err
 }
 
+struct ResponseReadTimeouts {
+    first_byte: Duration,
+    idle: Duration,
+}
+
+impl ResponseReadTimeouts {
+    fn uniform(limit: Duration) -> Self {
+        Self {
+            first_byte: limit,
+            idle: limit,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_http_response_streaming_with_keep_alive_and_credentials<U, C>(
     upstream: &mut U,
     client: &mut C,
     request_method: &str,
     downstream_keep_alive_allowed: bool,
-    read_timeout: Option<Duration>,
+    timeouts: ResponseReadTimeouts,
     client_write_timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
     credential_recorder: Option<&CredentialHeadRecorder>,
@@ -4772,49 +4792,29 @@ where
     let mut final_connection_nominated: HashSet<String> = HashSet::new();
     let mut write_state = DownstreamWriteState::default();
 
+    let mut limit = timeouts.first_byte;
     loop {
-        let read_res = match read_timeout {
-            Some(limit) => {
-                tokio::select! {
-                    biased;
-                    () = wait_for_shutdown(shutdown_rx) => {
-                        let _ = flush_interrupted_response_credentials(
-                            &mut tracker,
-                            &mut recorded_head_count,
-                            credential_recorder,
-                            pii_errors,
-                            false,
-                        );
-                        if write_state.committed_close_delimited {
-                            return Err(write_state.into_error(anyhow::anyhow!(
-                                "proxy shutdown interrupted close-delimited HTTP response"
-                            )));
-                        }
-                        return Ok(None);
-                    }
-                    res = timeout(limit, upstream.read(&mut buf[..])) => {
-                        match res {
-                            Ok(r) => r,
-                            Err(_) => {
-                                let _ = flush_interrupted_response_credentials(
-                                    &mut tracker,
-                                    &mut recorded_head_count,
-                                    credential_recorder,
-                                    pii_errors,
-                                    false,
-                                );
-                                return Err(write_state.into_error(anyhow::anyhow!(
-                                    "timed out reading HTTP response from upstream"
-                                )));
-                            }
-                        }
-                    }
+        let read_res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => {
+                let _ = flush_interrupted_response_credentials(
+                    &mut tracker,
+                    &mut recorded_head_count,
+                    credential_recorder,
+                    pii_errors,
+                    false,
+                );
+                if write_state.committed_close_delimited {
+                    return Err(write_state.into_error(anyhow::anyhow!(
+                        "proxy shutdown interrupted close-delimited HTTP response"
+                    )));
                 }
+                return Ok(None);
             }
-            None => {
-                tokio::select! {
-                    biased;
-                    () = wait_for_shutdown(shutdown_rx) => {
+            res = timeout(limit, upstream.read(&mut buf[..])) => {
+                match res {
+                    Ok(r) => r,
+                    Err(_) => {
                         let _ = flush_interrupted_response_credentials(
                             &mut tracker,
                             &mut recorded_head_count,
@@ -4822,17 +4822,14 @@ where
                             pii_errors,
                             false,
                         );
-                        if write_state.committed_close_delimited {
-                            return Err(write_state.into_error(anyhow::anyhow!(
-                                "proxy shutdown interrupted close-delimited HTTP response"
-                            )));
-                        }
-                        return Ok(None);
+                        return Err(write_state.into_error(anyhow::anyhow!(
+                            "timed out reading HTTP response from upstream"
+                        )));
                     }
-                    res = upstream.read(&mut buf[..]) => res,
                 }
             }
         };
+        limit = timeouts.idle;
 
         let n = match read_res {
             Ok(n) => n,
@@ -8074,7 +8071,7 @@ mod tests {
             &mut up_reader,
             &mut cli_proxy_side,
             "POST",
-            Some(Duration::from_secs(2)),
+            Duration::from_secs(2),
             Duration::from_millis(60),
             &mut shutdown_rx,
         )
@@ -8741,7 +8738,7 @@ mod tests {
                 &mut up_r,
                 &mut cli_w,
                 "POST",
-                Some(Duration::from_secs(2)),
+                Duration::from_secs(2),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
             )
@@ -8791,7 +8788,7 @@ mod tests {
                 &mut up_r,
                 &mut cli_w,
                 "POST",
-                Some(Duration::from_secs(2)),
+                Duration::from_secs(2),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
             )
@@ -8871,7 +8868,7 @@ mod tests {
                 &mut up_r,
                 &mut cli,
                 "POST",
-                Some(Duration::from_secs(2)),
+                Duration::from_secs(2),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
             )
@@ -8907,18 +8904,21 @@ mod tests {
             }
         });
 
-        let proxy = AgyLoopbackProxy::start_with_test_config(
+        let (bundle, guard, mut state) = AgyLoopbackProxy::prepare_state(
             DEFAULT_AGY_UPSTREAM_HOST,
             relay_addr,
             temp_dir.path(),
-            None,
-            None,
-            None,
             Arc::new(PiiGuard::new(PiiMode::Off)),
-            Duration::from_millis(80),
-            Duration::from_secs(2),
+            None,
+            None,
+            None,
         )
         .await?;
+        assert!(state.relay_response_timeout > state.route1_idle_read_timeout);
+        // Change only the response deadline. Reusing the client idle timeout here
+        // would leave the stalled request waiting beyond the test deadline.
+        state.relay_response_timeout = Duration::from_millis(80);
+        let proxy = AgyLoopbackProxy::start_with_state(bundle, guard, state).await?;
 
         let mut tcp = TcpStream::connect(proxy.proxy_addr()).await?;
         tcp.write_all(
@@ -9256,7 +9256,7 @@ mod tests {
                 &mut up_r,
                 &mut cli_w,
                 "POST",
-                Some(Duration::from_secs(2)),
+                Duration::from_secs(2),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
             )
@@ -9291,7 +9291,7 @@ mod tests {
                 &mut up_r,
                 &mut cli_w,
                 "POST",
-                Some(Duration::from_secs(2)),
+                Duration::from_secs(2),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
             )
@@ -9325,7 +9325,7 @@ mod tests {
                 &mut up_r,
                 &mut cli_w,
                 "GET",
-                Some(Duration::from_secs(2)),
+                Duration::from_secs(2),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
             )
@@ -9917,7 +9917,7 @@ mod tests {
             &mut cli_w,
             "POST",
             false, // client asked for close -> local downstream emits Connection: close
-            Some(Duration::from_secs(2)),
+            Duration::from_secs(2),
             Duration::from_secs(2),
             &mut shutdown_rx,
         )
@@ -10464,7 +10464,7 @@ mod tests {
                 &mut cli_w,
                 "POST",
                 true,
-                Some(Duration::from_secs(5)),
+                Duration::from_secs(5),
                 Duration::from_secs(5),
                 &mut shutdown_rx,
             )
@@ -10689,6 +10689,7 @@ mod tests {
                 credential_recorder: None,
                 direct_request_validator: None,
                 route1_idle_read_timeout: Duration::from_secs(5),
+                relay_response_timeout: Duration::from_secs(5),
                 route1_client_write_timeout: Duration::from_secs(5),
                 conn_limit: Arc::new(Semaphore::new(4)),
                 reject_limit: Arc::new(Semaphore::new(4)),
@@ -10822,7 +10823,7 @@ mod tests {
                 &mut up_r,
                 &mut cli_w,
                 "POST",
-                Some(Duration::from_millis(80)),
+                Duration::from_millis(80),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
             )
@@ -10857,7 +10858,7 @@ mod tests {
                 &mut up_r,
                 &mut cli_w,
                 "POST",
-                Some(Duration::from_millis(80)),
+                Duration::from_millis(80),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
             )
@@ -10892,7 +10893,7 @@ mod tests {
                 &mut up_r,
                 &mut cli_w,
                 "GET",
-                Some(Duration::from_secs(2)),
+                Duration::from_secs(2),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
             )
@@ -12186,7 +12187,7 @@ mod tests {
                 &mut cli_w,
                 "POST",
                 true,
-                Some(Duration::from_secs(2)),
+                ResponseReadTimeouts::uniform(Duration::from_secs(2)),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
                 Some(&recorder),
@@ -12237,7 +12238,7 @@ mod tests {
                 &mut cli_w,
                 "POST",
                 true,
-                Some(Duration::from_secs(2)),
+                ResponseReadTimeouts::uniform(Duration::from_secs(2)),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
                 Some(&recorder),
@@ -12297,6 +12298,7 @@ mod tests {
                 credential_recorder: None,
                 direct_request_validator: None,
                 route1_idle_read_timeout: Duration::from_secs(10),
+                relay_response_timeout: Duration::from_secs(10),
                 route1_client_write_timeout: Duration::from_secs(2),
                 conn_limit: Arc::new(Semaphore::new(4)),
                 reject_limit: Arc::new(Semaphore::new(4)),
@@ -13176,7 +13178,7 @@ mod tests {
                 &mut cli_w,
                 "POST",
                 true,
-                Some(Duration::from_secs(2)),
+                ResponseReadTimeouts::uniform(Duration::from_secs(2)),
                 Duration::from_secs(2),
                 &mut shutdown_rx,
                 Some(&recorder),
@@ -13243,7 +13245,7 @@ mod tests {
                     &mut cli_w,
                     "POST",
                     true,
-                    Some(Duration::from_secs(2)),
+                    ResponseReadTimeouts::uniform(Duration::from_secs(2)),
                     Duration::from_secs(2),
                     &mut shutdown_rx,
                     Some(&recorder),
@@ -13301,7 +13303,7 @@ mod tests {
                     &mut cli_w,
                     "POST",
                     true,
-                    Some(Duration::from_secs(2)),
+                    ResponseReadTimeouts::uniform(Duration::from_secs(2)),
                     Duration::from_secs(2),
                     &mut shutdown_rx,
                     Some(&recorder),
@@ -13358,7 +13360,7 @@ mod tests {
                     &mut cli_w,
                     "GET",
                     true,
-                    Some(Duration::from_secs(2)),
+                    ResponseReadTimeouts::uniform(Duration::from_secs(2)),
                     Duration::from_secs(2),
                     &mut shutdown_rx,
                     Some(&recorder),

@@ -208,7 +208,7 @@ On shutdown the verifier stops accepting new connections and gives existing conn
 ### 2. Run a CLI Inside an Isolated Clean Sandbox (`claude`, `codex`, or `agy`)
 
 ```bash
-# OpenAI Codex over WebSockets (gpt-6.3-astra, high reasoning, QS-2 JWT nullifier)
+# Codex with ChatGPT sign-in over streaming HTTP (gpt-6.3-astra, high reasoning)
 ./target/release/noldor run \
   --provider codex \
   --model gpt-6.3-astra \
@@ -220,24 +220,24 @@ On shutdown the verifier stops accepting new connections and gives existing conn
   --out-dir ./out-codex \
   --prompt "Explain post-quantum ML-KEM in two sentences."
 
-# Claude Code (claude-opus-5-5, high reasoning, commit-before-decrypt)
+# Claude Code (claude-opus-5-5, xhigh reasoning, commit-before-decrypt)
 ./target/release/noldor run \
   --provider claude \
   --model claude-opus-5-5 \
-  --reasoning-effort high \
-  --task-id task-001 \
+  --reasoning-effort xhigh \
+  --task-id task-002 \
   --commit-before-decrypt \
   --verifier 127.0.0.1:7443 \
   --verifier-pubkey verifier.pqpub.json \
   --out-dir ./out-claude \
   --prompt "Explain post-quantum ML-KEM in two sentences."
 
-# Google Antigravity CLI (gemini-4-neon-high, built-in pure-Rust loopback CONNECT shim)
+# Google Antigravity CLI (Gemini 4 Neon, xhigh reasoning)
 ./target/release/noldor run \
   --provider agy \
-  --model gemini-4-neon \
-  --reasoning-effort high \
-  --task-id task-001 \
+  --model gemini-4-neon-xhigh \
+  --reasoning-effort xhigh \
+  --task-id task-003 \
   --commit-before-decrypt \
   --verifier 127.0.0.1:7443 \
   --verifier-pubkey verifier.pqpub.json \
@@ -266,6 +266,8 @@ This sends the session through `verifier.westmarch.org:9444` and pins its key. T
 
 Use `--allow-tools` only for trusted work. Westmarch research requires actual tool calls across multiple turns and a completed answer. A successful local verification does not guarantee acceptance. Assign each parallel worker its own task and output directory. If the verifier returns `task_id_already_used`, recover the original receipt or contact the task issuer.
 
+Check the exit status and require `all_receipts_verified: true` in the JSON report before using any receipt. A failed connection can invalidate a run even if a later attempt produces a signed answer. An `audit_failed` result means at least one required check failed or could not finish. Do not submit any answer from that run.
+
 The JSON report separates `summary_receipts_count` from `summary_turns_count`. In summary mode the legacy `receipts_count` counts turns. After checking the result, pass the signed file listed in `summary_receipt_files` to `westmarch attest <entry> <summary-file>`. Noldor does not upload it automatically. Keep the audit archive, its key, and the run report private.
 
 ### 3. Verify Receipts & Multi-Turn Chains Offline
@@ -286,7 +288,7 @@ The JSON report separates `summary_receipts_count` from `summary_turns_count`. I
 
 ### 4. Zero-Retention Summary Mode, Selective Reveal & Cloud-Agnostic Docker (`v0.2.0+`)
 
-Protocol v6 requires matching Relay and Verifier wire versions. Relay and Run select deferred session signing with `--summary-only` or `--deferred-summary-signing`. Relay checks each acknowledgement against local turn facts before releasing a commit-before-decrypt response. At close it verifies one Dual-PQ summary signature. Pass `--signed-per-turn` to require a signed receipt for every turn.
+Roll out the verifier before updating clients. A v7 verifier uses the earlier summary rules with v6 relays. A v7 relay stops at the handshake with a v6 verifier. Relay and Run select deferred session signing with `--summary-only` or `--deferred-summary-signing`. Relay checks each acknowledgement against local turn facts before releasing a commit-before-decrypt response. At close it verifies one Dual-PQ summary signature. Pass `--signed-per-turn` to require a signed receipt for every turn.
 
 To compare the response windows over simulated latency, run `noldor self-bench --turns 3 --summary-only --simulated-rtt-ms 40 --window-records 1` and repeat with `--window-records 64`. The report includes directional wire bytes, signature count, elapsed time and peak RSS.
 
@@ -360,7 +362,7 @@ A task ID beginning with `audio-v1:` opts a Codex HTTP session into an optional 
 
 The verifier and relay independently compute `audio_sha384` over the decoded bytes. They hash the request as compact, recursively key-sorted JSON for `context_sha384`. Array order, developer content, tool declarations and settings are preserved. The final two content blocks retain only their types. The exact user text is covered separately by `initial_prompt_sha384`. Only narrowly typed per-session identifiers and timing metadata are normalized in `src/audio_request.rs`. The authenticated wire bytes remain covered by the original Merkle root.
 
-For a dedicated two-turn session, use an `audio-v2:` task with keep-alive enabled. Start the relay before creating a fresh Codex thread. The first request contains a developer-only prefix and one text-only user message. The next request must extend it with a single final assistant message and a user message containing an MP3 and text. Verify all four text digests in order.
+For a dedicated two-turn session, use an `audio-v2:` task with keep-alive enabled. Start the relay before creating a fresh Codex thread. The first request contains a developer-only prefix and one text-only user message. The next request must extend it with a single final assistant message and a user message containing an MP3 and text. Verify all four text digests in order. This format requires a single visible reply between the questions. If the client replays opaque reasoning, use the WebSocket follow-up flow below. A successful HTTP exchange alone does not establish an audio handoff.
 
 | Content | Signed field |
 | --- | --- |
@@ -375,7 +377,7 @@ For audio follow-ups and single-use prompts the relay can repeat the initial Web
 
 Give each recording a distinct task ID, relay port and output directory. Keep the turns for one recording in order on its own connection. Bound the number of active recordings by the service and account limits. Drain running sessions before renewing shared access.
 
-On graceful shutdown, `noldor relay` exits with status `5` if the local privacy guard rejected a request. Discard that recording and leave it out of automatic retries. A client may otherwise see only a closed socket. Exit status alone never proves that a recording was verified.
+On graceful shutdown, `noldor relay` exits with status `5` if the local privacy guard rejected a request. Discard that recording and leave it out of automatic retries. A client may otherwise see only a closed socket. For `prompt-v1:` and `audio-v1:` through `audio-v4:` in summary-only mode, the relay also exits with an error if a session starts without producing the required proof. A signed partial transcript can still exist. Always verify the signature, task and required evidence.
 
 ### Single-use prompts
 
@@ -396,6 +398,12 @@ For Codex, drive the app-server directly. The text-only `noldor run --follow-up`
 The `audio-v3:` proof is specific to Codex WebSockets. Start `noldor relay` with that task prefix and keep-alive enabled. Drive a fresh thread with three sequential `turn/start` calls. Wait for each `turn/completed` before asking the next question. The first exchange requests the recording. The second sends the MP3 and listening prompt. The third sends one text question. Keep the same thread and WebSocket open. The relay blocks HTTP fallback, reconnects and repeated audio for this task. The base64-encoded request must fit the 31 MiB fast-body limit.
 
 The provider continues via `previous_response_id`. The verifier checks response continuity and both one-message deltas. Pin the initial `audio_request.context_sha384` and the continuation template in `audio_request.handoff.follow_up.context_sha384`. Require all three turns, a verified chain and the expected tool policy. Alongside the first three digests above, verify `follow_up.audio_output_sha384` against the listening answer and `follow_up.prompt_sha384` against the follow-up question. The final output digest covers the last answer. The application controls when the CLI receives each user message. The relay never edits a signed conversation.
+
+When Codex supplies per-block provenance, Noldor checks each user block in order. The context digest includes a marker for that metadata and omits typed message turn IDs and creation times. It still covers developer text, developer provenance and tool definitions. The original transcript commits to every byte. Noldor can replay older single-turn receipts that included the timestamps.
+
+For repeatable context pins, use a fixed client version and configuration. Isolated Noldor profiles set `skills.include_instructions = false` so the generated catalog cannot add a random workspace path. Apply the same setting when driving a separate Codex app server. Verify a new template before using it as a pin.
+
+For a recording thread that may sit idle, merge `{"features":{"apps":false}}` into its `thread/start` config before the first message. Codex can otherwise refresh its tool catalog while waiting and prepend developer items to a later turn. That changes the signed context. The relay rejects the turn with `invalid_audio_sequence` even if the socket stayed open. Keep this setting local to the recording thread and verify the resulting context pins.
 
 Use `audio-v4:` for a fourth turn containing a second text question in the same session. Wait for the third answer before sending it. Require exactly four verified turns with the same continuation template. The additional signed fields `follow_up.continuation.output_sha384` and `follow_up.continuation.prompt_sha384` commit to the third answer and fourth question in that order. The final output digest covers the fourth answer.
 
@@ -469,9 +477,9 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.24` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.25` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
-| **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
+| **Daemon Wire Protocol** | `7` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Upgrade verifiers first. They accept v6 relays with the earlier summary rules. New relays require v7 before starting a model request. |
 
 Releases are tagged as `vX.Y.Z` on `main` and published under [GitHub Releases](https://github.com/cobuildwithus/noldor/releases).
 

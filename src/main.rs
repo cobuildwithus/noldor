@@ -846,8 +846,7 @@ fn main() -> Result<std::process::ExitCode> {
         let task = args.task_id.as_deref();
         // A listener launches one relay per recording. Keep the network
         // available during a busy turn without reserving a worker per core.
-        if noldor::audio_request::is_handoff(task) || noldor::audio_request::is_follow_up(task)
-            || noldor::audio_request::is_prompt(task) {
+        if noldor::audio_request::is_handoff(task) || noldor::audio_request::requires_audio_websocket(task) {
             builder.worker_threads(2);
         }
     }
@@ -6441,14 +6440,41 @@ impl SummaryFinalizeState {
 }
 
 #[derive(Default)]
-struct FollowUpSocket {
-    opened: AtomicBool,
+struct AudioRelay {
+    single_socket: bool,
+    started: AtomicBool,
     response_withheld: AtomicBool,
+    proof_written: AtomicBool,
+}
+
+impl AudioRelay {
+    fn for_task(task: Option<&str>) -> Option<Arc<Self>> {
+        use noldor::audio_request::{is_handoff, is_isolated, requires_audio_websocket};
+
+        let single_socket = requires_audio_websocket(task);
+        (single_socket || is_isolated(task) || is_handoff(task))
+            .then(|| Arc::new(Self { single_socket, ..Self::default() }))
+    }
+
+    fn admit(&self, websocket: bool) -> bool {
+        if self.single_socket && !websocket {
+            return false;
+        }
+        let started = self.started.swap(true, Ordering::AcqRel);
+        !self.single_socket || !started
+    }
+
+    fn check_completion(&self) -> Result<()> {
+        if self.started.load(Ordering::Acquire) && !self.proof_written.load(Ordering::Acquire) {
+            bail!("incomplete audio session: no summary with the requested proof was written");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
 struct RelayServerContext {
-    follow_up_socket: Option<Arc<FollowUpSocket>>,
+    audio_relay: Option<Arc<AudioRelay>>,
     out_dir_lock: Arc<OutDirExclusiveLock>,
     daemon: RelayDaemon,
     upstream_host: String,
@@ -6465,8 +6491,7 @@ struct RelayServerContext {
     recorded_summaries: Option<Arc<StdMutex<Vec<(u64, PathBuf, PathBuf, PathBuf)>>>>,
     recorded_audits: Option<Arc<StdMutex<BoundedAuditTracker>>>,
     local_ws_audit_failures: Option<Arc<StdMutex<BoundedAuditTracker>>>,
-    sybil_errors: Option<Arc<RunSybilErrors>>,
-    policy_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
+    rejections: Option<Arc<RunRejections>>,
     saw_retryable: Arc<AtomicBool>,
     secret_leak_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
     pii_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
@@ -6722,35 +6747,40 @@ impl RelayServerContext {
     }
 }
 
-struct RunSybilErrors {
-    log: StdMutex<BoundedErrorLog>,
-    duplicate_task: tokio::sync::watch::Sender<bool>,
+#[derive(Default)]
+struct RunRejections {
+    sybil: StdMutex<BoundedErrorLog>,
+    policy: StdMutex<BoundedErrorLog>,
+    stop: tokio::sync::watch::Sender<Option<&'static str>>,
 }
 
-impl RunSybilErrors {
+impl RunRejections {
     fn record(&self, message: &str) {
-        if let Ok(mut log) = self.log.lock() {
+        let log = if message.contains("SYBIL_DUPLICATE") {
+            &self.sybil
+        } else if message.contains("POLICY_REJECTED") {
+            &self.policy
+        } else {
+            return;
+        };
+        if let Ok(mut log) = log.lock() {
             log.record(message);
         }
-        // A fresh provider retry cannot resume a consumed task. Keep this signal
-        // independent of the bounded samples, including during provider startup.
-        if message.contains("SYBIL_DUPLICATE: task_id_already_used.") {
-            self.duplicate_task.send_replace(true);
+        // A provider retry cannot resume a consumed task or recover a withheld
+        // response. Preserve the first cause, even if the sample log is full.
+        let code = diagnostic_for(message).0;
+        if matches!(
+            code,
+            "task_id_already_used" | "cbd_response_policy_rejected" | "shared_google_project"
+        ) {
+            self.stop.send_if_modified(|reason| {
+                if reason.is_some() {
+                    return false;
+                }
+                *reason = Some(code);
+                true
+            });
         }
-    }
-}
-
-fn record_sybil_error(ctx: &RelayServerContext, message: &str) {
-    if let Some(errors) = &ctx.sybil_errors {
-        errors.record(message);
-    }
-}
-
-fn record_policy_error(ctx: &RelayServerContext, message: &str) {
-    if let Some(policy_list) = &ctx.policy_errors
-        && let Ok(mut g) = policy_list.lock()
-    {
-        g.record(message);
     }
 }
 
@@ -7819,6 +7849,14 @@ async fn finalize_and_persist_summary_for_conn(ctx: &RelayServerContext, conn_id
         }
     };
 
+    // A partial transcript can have a valid signature but no task-specific evidence.
+    let payload = &summary_receipt.payload;
+    if let Some(audio) = &ctx.audio_relay
+        && (payload.audio_request.is_some() || payload.prompt_inputs.is_some())
+    {
+        audio.proof_written.store(true, Ordering::Release);
+    }
+
     eprintln!(
         "[relay summary] conn={conn_id} tier={} turns={} merkle={}.. summary={} audit_enc={}",
         summary_receipt.payload.assurance_tier,
@@ -8387,6 +8425,9 @@ async fn handle_local_ws_socket(
             split.secret_bytes.zeroize();
             let err_msg = format!("{e:#}");
             eprintln!("[relay ws] upgrade FAILED: {err_msg}");
+            if let Some(errors) = &ctx.rejections {
+                errors.record(&err_msg);
+            }
             if err_msg.contains(ADMITTED_PRE_SEND_BLOCK_MARKER)
                 || err_msg.contains(RESPONSE_CREDENTIAL_BLOCK_MARKER)
             {
@@ -8398,7 +8439,6 @@ async fn handle_local_ws_socket(
                 )
                 .await;
             } else if err_msg.contains("SYBIL_DUPLICATE") {
-                record_sybil_error(&ctx, &err_msg);
                 write_json_http_error(
                     &mut local_sock,
                     "403 Forbidden",
@@ -8407,7 +8447,6 @@ async fn handle_local_ws_socket(
                 )
                 .await;
             } else if err_msg.contains("POLICY_REJECTED") {
-                record_policy_error(&ctx, &err_msg);
                 write_json_http_error(
                     &mut local_sock,
                     "403 Forbidden",
@@ -8527,7 +8566,14 @@ async fn handle_local_ws_socket(
                             break;
                         }
                     };
-                    if ctx.follow_up_socket.is_some() && !audio_turns.accept(&sanitized_bytes) {
+                    if ctx.audio_relay.as_ref().is_some_and(|audio| audio.single_socket)
+                        && !audio_turns.accept(&sanitized_bytes)
+                    {
+                        if noldor::audio_request::is_follow_up(ws_session.task_id()) {
+                            eprintln!(
+                                "[relay] invalid_audio_sequence. Each follow-up needs one new user message on the same socket. If Codex refreshed its tools, set features.apps=false on the recording thread."
+                            );
+                        }
                         send_local_ws_close(&mut local_sock, 1008, "invalid_audio_sequence").await;
                         break;
                     }
@@ -8943,17 +8989,14 @@ async fn handle_local_ws_socket(
                             eprintln!("[relay ws conn={ws_conn_id}] turn FAILED: {err_msg}");
                             if !wrote_any
                                 && e.is::<noldor::protocol::WithheldResponse>()
-                                && let Some(socket) = &ctx.follow_up_socket
+                                && let Some(audio) = &ctx.audio_relay
                             {
-                                socket.response_withheld.store(true, Ordering::Release);
+                                audio.response_withheld.store(true, Ordering::Release);
                             }
                             let is_sybil = err_msg.contains("SYBIL_DUPLICATE");
                             let is_policy = err_msg.contains("POLICY_REJECTED");
-                            if is_sybil {
-                                record_sybil_error(&ctx, &err_msg);
-                            }
-                            if is_policy {
-                                record_policy_error(&ctx, &err_msg);
+                            if let Some(errors) = &ctx.rejections {
+                                errors.record(&err_msg);
                             }
                             if !wrote_any {
                                 if let Some(pong_reason) = active_pong_block_reason {
@@ -9584,15 +9627,15 @@ async fn handle_local_relay_socket(
 
         // A CLI may retry a closed socket with its full history or switch to
         // HTTP. A follow-up must stay on the original connection.
-        if let Some(socket) = &ctx.follow_up_socket
-            && (!is_websocket_upgrade_request(&raw_head) || socket.opened.swap(true, Ordering::AcqRel))
+        let websocket = is_websocket_upgrade_request(&raw_head);
+        if let Some(audio) = &ctx.audio_relay && !audio.admit(websocket)
         {
             raw_head.zeroize();
             write_json_http_error(&mut local_sock, "409 Conflict", "audio_session_required",
                 "Audio follow-ups require one continuous WebSocket session").await;
             break;
         }
-        if is_websocket_upgrade_request(&raw_head) {
+        if websocket {
             if !body.is_empty() {
                 raw_head.zeroize();
                 write_json_http_error(
@@ -10030,11 +10073,8 @@ async fn handle_local_relay_socket(
                     || err_msg.contains(RESPONSE_CREDENTIAL_BLOCK_MARKER);
                 let is_sybil = err_msg.contains("SYBIL_DUPLICATE");
                 let is_policy = err_msg.contains("POLICY_REJECTED");
-                if is_sybil {
-                    record_sybil_error(&ctx, &err_msg);
-                }
-                if is_policy {
-                    record_policy_error(&ctx, &err_msg);
+                if let Some(errors) = &ctx.rejections {
+                    errors.record(&err_msg);
                 }
                 // NEVER inject an error response mid-stream if bytes were already written!
                 if !wrote_any {
@@ -10513,8 +10553,7 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
         Arc::new(verifier_pubkey_path.into_iter().collect());
 
     let ctx = RelayServerContext {
-        follow_up_socket: noldor::audio_request::requires_audio_websocket(task_id.as_deref())
-            .then(Arc::default),
+        audio_relay: AudioRelay::for_task(task_id.as_deref()),
         out_dir_lock: out_dir_lock.clone(),
         daemon: daemon.clone(),
         upstream_host,
@@ -10531,8 +10570,7 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
         recorded_summaries: None,
         recorded_audits: Some(recorded_audits.clone()),
         local_ws_audit_failures: Some(local_ws_audit_failures.clone()),
-        sybil_errors: None,
-        policy_errors: None,
+        rejections: None,
         saw_retryable: Arc::default(),
         secret_leak_errors: Some(recorded_secret_leak_errors.clone()),
         pii_errors: Some(recorded_pii_errors.clone()),
@@ -10724,8 +10762,8 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
                     .unwrap_or_default();
                 // A withheld response can also prevent the final close audit.
                 // Preserve the failure and its cause, even after HTTP fallback.
-                let withheld = ctx.follow_up_socket.as_ref().is_some_and(|socket| {
-                    socket.response_withheld.load(Ordering::Acquire)
+                let withheld = ctx.audio_relay.as_ref().is_some_and(|audio| {
+                    audio.response_withheld.load(Ordering::Acquire)
                 }) && secret_leak_errs.is_empty() && pii_errs.is_empty();
                 if !audit_errors.is_empty() {
                     let audit = anyhow::anyhow!(
@@ -10767,6 +10805,9 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
                 }
                 if withheld {
                     bail!(noldor::protocol::WithheldResponse);
+                }
+                if ctx.summary_only && let Some(audio) = &ctx.audio_relay {
+                    audio.check_completion()?;
                 }
                 break;
             }
@@ -11355,22 +11396,7 @@ fn prepare_codex_workspace_and_route(
         ("api.openai.com".to_string(), default_base_url.clone(), Vec::new())
     };
     if base_url != default_base_url && ws.codex_home().is_some() {
-        let escaped_url = serde_json::to_string(&base_url)
-            .context("escape resolved relay_base_url for Codex config.toml")?;
-        let config_toml = format!(
-            "# Minimal isolated Codex config generated by noldor sandbox.\n\
-             openai_base_url = {escaped_url}\n\
-             check_for_update_on_startup = false\n\
-             \n\
-             [analytics]\n\
-             enabled = false\n\
-             \n\
-             [history]\n\
-             persistence = \"none\"\n\
-             \n\
-             [feedback]\n\
-             enabled = false\n"
-        );
+        let config_toml = noldor::sandbox::codex_config_toml(&base_url, uses_chatgpt_oauth)?;
         ws.write_codex_config_toml(&config_toml)
             .context("update minimal Codex config.toml with resolved relay_base_url")?;
     }
@@ -12328,7 +12354,7 @@ fn ensure_runner_active(shutdown: &AtomicBool) -> Result<()> {
 enum StopReason {
     Signal,
     Timeout,
-    DuplicateTask,
+    VerifierRejected,
 }
 
 impl StopReason {
@@ -12336,7 +12362,7 @@ impl StopReason {
         match self {
             Self::Signal => "shutdown signal received",
             Self::Timeout => "provider CLI wall-clock timeout expired",
-            Self::DuplicateTask => "verifier rejected the run: task_id_already_used",
+            Self::VerifierRejected => "verifier rejected the run",
         }
     }
 }
@@ -12800,14 +12826,9 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         Arc::new(StdMutex::new(BoundedAuditTracker::unbounded()));
     let local_ws_audit_failures: Arc<StdMutex<BoundedAuditTracker>> =
         Arc::new(StdMutex::new(BoundedAuditTracker::unbounded()));
-    let (duplicate_task, mut duplicate_task_rx) = tokio::sync::watch::channel(false);
-    let recorded_sybil_errors = Arc::new(RunSybilErrors {
-        log: StdMutex::default(),
-        duplicate_task,
-    });
+    let rejections = Arc::new(RunRejections::default());
+    let mut rejection_rx = rejections.stop.subscribe();
     let saw_retryable = Arc::new(AtomicBool::new(false));
-    let recorded_policy_errors: Arc<StdMutex<BoundedErrorLog>> =
-        Arc::new(StdMutex::new(BoundedErrorLog::default()));
     let recorded_secret_leak_errors: Arc<StdMutex<BoundedErrorLog>> =
         Arc::new(StdMutex::new(BoundedErrorLog::default()));
     let recorded_pii_errors: Arc<StdMutex<BoundedErrorLog>> =
@@ -12847,7 +12868,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     }
 
     let relay_ctx = RelayServerContext {
-        follow_up_socket: None,
+        audio_relay: None,
         out_dir_lock: out_dir_lock.clone(),
         daemon: daemon.clone(),
         upstream_host: upstream_host.clone(),
@@ -12866,8 +12887,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         recorded_summaries: Some(recorded_summaries.clone()),
         recorded_audits: Some(recorded_audits.clone()),
         local_ws_audit_failures: Some(local_ws_audit_failures.clone()),
-        sybil_errors: Some(recorded_sybil_errors.clone()),
-        policy_errors: Some(recorded_policy_errors.clone()),
+        rejections: Some(rejections.clone()),
         saw_retryable: saw_retryable.clone(),
         secret_leak_errors: Some(recorded_secret_leak_errors.clone()),
         pii_errors: Some(recorded_pii_errors.clone()),
@@ -13083,7 +13103,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     let stop = async {
         let reason = tokio::select! {
             biased;
-            Ok(()) = duplicate_task_rx.changed() => StopReason::DuplicateTask,
+            Ok(()) = rejection_rx.changed() => StopReason::VerifierRejected,
             reason = child_stop_requested(timeout_secs, wait_for_shutdown_signal()) => reason,
         };
         timed_out = reason == StopReason::Timeout;
@@ -13428,12 +13448,13 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     }
     drop(workspace);
 
-    let sybil_errs = recorded_sybil_errors
-        .log
+    let sybil_errs = rejections
+        .sybil
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let mut policy_errs = recorded_policy_errors
+    let mut policy_errs = rejections
+        .policy
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
@@ -13609,7 +13630,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         eprintln!("[run] child CLI stderr omitted ({reason})");
     }
 
-    let duplicate_task = *duplicate_task_rx.borrow();
+    let rejection = *rejection_rx.borrow();
     let follow_up_ok = !multi_turn
         || (answers.len() == requested_turns
             && exit_code == 0
@@ -13625,7 +13646,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         && follow_up_ok
         && !prompt_write_failed
         && !timed_out
-        && !duplicate_task
+        && rejection.is_none()
         && sybil_errs.is_empty()
         && policy_errs.is_empty()
         && secret_leak_errs.is_empty()
@@ -13638,8 +13659,8 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         && policy_verified != Some(false);
     let failed = !all_receipts_verified || exit_code != 0;
     let diagnostic = failed.then(|| {
-        let (code, reason) = if duplicate_task {
-            ("task_id_already_used", "verifier rejected the turn")
+        let (code, reason) = if let Some(code) = rejection {
+            (code, "verifier rejected the turn")
         } else if timed_out {
             (
                 "child_timeout",
@@ -13655,8 +13676,9 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
             (code, "verifier rejected the turn")
         } else if login_failed && sybil_errs.is_empty() && policy_errs.is_empty() {
             ("codex_login_failed", "Codex could not refresh its sign-in")
+        } else if !anti_body_tamper_ok || has_incomplete_response_audit {
+            ("audit_failed", "one or more connections failed verification")
         } else if saw_retryable.load(Ordering::Relaxed)
-            && anti_body_tamper_ok
             && !produced_any
             && sybil_errs.is_empty()
             && policy_errs.is_empty()
@@ -13732,8 +13754,8 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
 
     println!("{}", serde_json::to_string_pretty(&summary)?);
     *summary_written = true;
-    if duplicate_task {
-        let (code, hint) = diagnostic_for("task_id_already_used");
+    if let Some(reason) = rejection {
+        let (code, hint) = diagnostic_for(reason);
         bail!("{code}. {hint}");
     }
     if timed_out {
@@ -13750,7 +13772,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         );
     }
     if !anti_body_tamper_ok {
-        bail!("close-time anti-body-tamper audit reported tampered body records");
+        bail!("close-time anti-body-tamper audit failed or was incomplete");
     }
     if !secret_leak_errs.is_empty() {
         bail!(
@@ -14896,6 +14918,8 @@ mod tests {
             diagnostic_for("POLICY_REJECTED: thinking_mismatch.").0,
             "thinking_mismatch"
         );
+        assert_eq!(diagnostic_for("SYBIL_DUPLICATE: shared_google_project.").0, "shared_google_project");
+        assert_eq!(diagnostic_for("audit_failed").0, "audit_failed");
         assert_eq!(RETRYABLE_HTTP_RESPONSE, b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         Ok(())
     }
@@ -14927,11 +14951,8 @@ mod tests {
                 .1
                 .contains("--out-dir")
         );
-        let (duplicate_task, mut rx) = tokio::sync::watch::channel(false);
-        let errors = RunSybilErrors {
-            log: StdMutex::default(),
-            duplicate_task,
-        };
+        let errors = RunRejections::default();
+        let mut rx = errors.stop.subscribe();
         for _ in 0..MAX_RECORDED_DAEMON_ERRORS {
             errors.record("SYBIL_DUPLICATE: assistant_turn_mismatch.");
         }
@@ -14939,16 +14960,25 @@ mod tests {
         errors.record("PRE_SEND_REJECTED SYBIL_DUPLICATE: task_id_already_used.");
         assert!(rx.has_changed().unwrap());
         rx.changed().await.unwrap();
-        assert!(*rx.borrow());
+        assert_eq!(*rx.borrow(), Some("task_id_already_used"));
         assert_eq!(
-            errors.log.lock().unwrap().total,
+            errors.sybil.lock().unwrap().total,
             MAX_RECORDED_DAEMON_ERRORS + 1
         );
-        assert!(
-            StopReason::DuplicateTask
-                .diagnostic()
-                .contains("task_id_already_used")
-        );
+    }
+
+    #[test]
+    fn terminal_rejection_survives_a_provider_retry() {
+        let errors = RunRejections::default();
+        let rx = errors.stop.subscribe();
+        errors.record("upstream_retryable");
+        assert_eq!(*rx.borrow(), None);
+        errors.record("POLICY_REJECTED: cbd_response_policy_rejected");
+        assert_eq!(*rx.borrow(), Some("cbd_response_policy_rejected"));
+        errors.record("PRE_SEND_REJECTED SYBIL_DUPLICATE: task_id_already_used.");
+        assert_eq!(*rx.borrow(), Some("cbd_response_policy_rejected"));
+        assert_eq!(errors.policy.lock().unwrap().total, 1);
+        assert_eq!(errors.sybil.lock().unwrap().total, 1);
     }
 
     #[test]
@@ -14959,6 +14989,31 @@ mod tests {
         assert_eq!(cli_exit_status(block).unwrap(), ExitCode::from(5));
         let unrelated = anyhow::anyhow!(RelayPrivacyBlock.to_string());
         assert!(cli_exit_status(Err(unrelated)).is_err());
+    }
+
+    #[test]
+    fn started_audio_session_needs_a_persisted_task_proof() {
+        assert!(AudioRelay::for_task(Some("reading:trial")).is_none());
+        for version in 1..=4 {
+            let audio = AudioRelay::for_task(Some(&format!("audio-v{version}:trial"))).unwrap();
+            audio.check_completion().unwrap();
+            if version >= 3 {
+                assert!(!audio.admit(false));
+                assert!(audio.admit(true));
+                assert!(!audio.admit(true));
+            } else {
+                assert!(audio.admit(false));
+                assert!(audio.admit(false));
+            }
+            assert!(audio.check_completion().is_err());
+            audio.proof_written.store(true, Ordering::Release);
+            audio.check_completion().unwrap();
+        }
+        let task = format!("prompt-v1:{}", "a".repeat(64));
+        let prompt = AudioRelay::for_task(Some(&task)).unwrap();
+        assert!(!prompt.admit(false));
+        assert!(prompt.admit(true));
+        assert!(prompt.check_completion().is_err());
     }
 
     #[test]
@@ -21344,7 +21399,7 @@ mod tests {
             create_private_output_dir(&out_dir).expect("create relay out_dir");
             let secret_leak_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let ctx = RelayServerContext {
-                follow_up_socket: None,
+                audio_relay: None,
                 out_dir_lock: Arc::new(acquire_out_dir_exclusive_lock(&out_dir).unwrap()),
                 daemon,
                 upstream_host: "api.anthropic.com".to_string(),
@@ -21361,8 +21416,7 @@ mod tests {
                 recorded_summaries: None,
                 recorded_audits: None,
                 local_ws_audit_failures: None,
-                sybil_errors: None,
-                policy_errors: None,
+                rejections: None,
                 saw_retryable: Arc::default(),
                 secret_leak_errors: Some(secret_leak_errors.clone()),
                 pii_errors: None,
@@ -22141,7 +22195,7 @@ mod tests {
             let secret_leak_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let pii_errors = Arc::new(StdMutex::new(BoundedErrorLog::default()));
             let ctx = RelayServerContext {
-                follow_up_socket: None,
+                audio_relay: None,
                 out_dir_lock: Arc::new(acquire_out_dir_exclusive_lock(&out_dir).unwrap()),
                 daemon,
                 upstream_host: "api.openai.com".to_string(),
@@ -22161,8 +22215,7 @@ mod tests {
                 recorded_summaries: None,
                 recorded_audits: None,
                 local_ws_audit_failures: None,
-                sybil_errors: None,
-                policy_errors: None,
+                rejections: None,
                 saw_retryable: Arc::default(),
                 secret_leak_errors: Some(secret_leak_errors.clone()),
                 pii_errors: Some(pii_errors.clone()),
@@ -23601,6 +23654,12 @@ mod tests {
                 cfg_text.contains(&format!("openai_base_url = \"{base_url}\"")),
                 "rewritten config.toml must contain resolved ChatGPT relay URL: {cfg_text}"
             );
+
+            assert!(cfg_text.contains("model_provider = \"noldor\""));
+            assert!(cfg_text.contains(&format!("\nbase_url = \"{base_url}\"\n")));
+            assert!(cfg_text.contains("requires_openai_auth = true"));
+            assert!(cfg_text.contains("supports_websockets = false"));
+            assert!(cfg_text.contains("stream_idle_timeout_ms = 1800000"));
 
             // Verify retained-dirfd workspace identity check rejects a swapped workspace root!
             #[cfg(unix)]

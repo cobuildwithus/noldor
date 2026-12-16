@@ -26,6 +26,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha384};
 
+pub(crate) const CODEX_POST: &str = "POST /backend-api/codex/responses HTTP/1.1";
+pub(crate) const CODEX_WS: &str = "WS /backend-api/codex/responses HTTP/1.1";
+
 /// Maximum number of JSON values/nodes permitted in a single parsed JSON document to guard
 /// against unbounded flat-array / flat-object memory exhaustion DoS.
 pub const MAX_JSON_NODES: usize = 250_000;

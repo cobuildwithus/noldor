@@ -2,7 +2,9 @@
 //! handoff with a WebSocket follow-up. The relying party pins the contexts and checks the
 //! expected prompts, intermediate answer, signer, audio digest, task and output.
 
-use crate::policy::parse_json_value_no_duplicate_keys;
+use crate::policy::{
+    CODEX_POST as ENDPOINT, CODEX_WS as WS_ENDPOINT, parse_json_value_no_duplicate_keys,
+};
 use crate::tls13::sha384_bytes;
 use ::base64::{
     Engine,
@@ -75,9 +77,7 @@ pub fn is_prompt(task: Option<&str>) -> bool {
 }
 
 pub(crate) fn prompt_parts(user: &Value) -> Option<(&[Value], &str)> {
-    if user["role"] != "user" || user["type"] != "message"
-        || !user.as_object()?.keys().all(|k| matches!(k.as_str(), "type" | "role" | "content" | "id"))
-    {
+    if user["role"] != "user" || user["type"] != "message" || !user_message_fields(user) {
         return None;
     }
     let (text, parts) = user.get("content")?.as_array()?.split_last()?;
@@ -114,7 +114,7 @@ pub(crate) fn prompt_commitment(body: &Value) -> Option<(PromptInputs, &str)> {
         let (sha384, bytes) = audio_details(encoded)?;
         attachments.push(PromptAttachment { media_type: "audio/mpeg".into(), sha384, bytes });
     }
-    let context_sha384 = project_template(body, prefix, user, true, parts.len())?;
+    let context_sha384 = template_digest(body, prefix, user, Template::WebSocket)?;
     Some((PromptInputs { context_sha384, attachments, single_use: true }, question))
 }
 
@@ -123,11 +123,12 @@ pub(crate) fn prompt_reveal(line: &str, request: &Value, inputs: &PromptInputs, 
         .is_some_and(|(actual, text)| &actual == inputs && digest(text) == question)
 }
 
-const ENDPOINT: &str = "POST /backend-api/codex/responses HTTP/1.1";
-const WS_ENDPOINT: &str = "WS /backend-api/codex/responses HTTP/1.1";
-
 fn digest(text: &str) -> String {
     hex::encode(sha384_bytes(text.as_bytes()))
+}
+
+pub fn is_isolated(task: Option<&str>) -> bool {
+    task.is_some_and(|id| id.starts_with("audio-v1:"))
 }
 
 pub fn is_handoff(task: Option<&str>) -> bool {
@@ -186,6 +187,41 @@ fn normalize_metadata(metadata: &mut Value) -> Option<()> {
     Some(())
 }
 
+pub(crate) const MESSAGE_META: &str = "internal_chat_message_metadata_passthrough";
+
+fn message_stamp(meta: &Value) -> bool {
+    meta["turn_id"].as_str().is_some_and(uuid) && meta["create_time"].is_number()
+}
+
+// New Codex clients describe the source of each content block. Accept only
+// user-origin blocks in their original order, with no other metadata.
+fn user_provenance(meta: &Value, user: &Value) -> bool {
+    let kinds: &[&str] = match user["content"].as_array().map(Vec::len) {
+        Some(1) => &["user.text"],
+        Some(2) => &["user.audio", "user.text"],
+        Some(3) => &["user.audio", "user.audio", "user.text"],
+        _ => return false,
+    };
+    meta.as_object().is_some_and(|m| m.len() == 4)
+        && message_stamp(meta)
+        && meta["content_item_kinds"].as_array().is_some_and(|v| v == kinds)
+        && meta["content_item_metadata"].as_array().is_some_and(|items| {
+            items.len() == kinds.len() && items.iter().all(|entry| {
+                entry.as_object().is_some_and(|m| m.len() == 1)
+                    && entry["provenance"].as_object().is_some_and(|m| m.len() == 1)
+                    && entry["provenance"]["type"] == "user"
+            })
+        })
+}
+
+fn user_message_fields(user: &Value) -> bool {
+    user.as_object().is_some_and(|m| m.iter().all(|(k, v)| match k.as_str() {
+        "id" | "role" | "type" | "content" => true,
+        MESSAGE_META => user_provenance(v, user),
+        _ => false,
+    }))
+}
+
 pub(crate) fn encoded_audio(user: &Value) -> Option<&str> {
     if user.get("type")? != "message" || user.get("role")? != "user" {
         return None;
@@ -222,13 +258,22 @@ pub(crate) fn commitment(
     line: &str,
     request: Option<&Value>,
 ) -> Option<AudioRequest> {
-    if !task?.starts_with("audio-v1:") || host != "chatgpt.com" || line != ENDPOINT {
+    isolated_commitment(task, host, line, request?, Template::Http)
+}
+
+fn isolated_commitment(
+    task: Option<&str>,
+    host: &str,
+    line: &str,
+    body: &Value,
+    template: Template,
+) -> Option<AudioRequest> {
+    if !is_isolated(task) || host != "chatgpt.com" || line != ENDPOINT {
         return None;
     }
-    let body = request?;
     let (user, prefix, encoded) = isolated_input(body)?;
     Some(AudioRequest {
-        context_sha384: context_digest(body, prefix, user)?,
+        context_sha384: template_digest(body, prefix, user, template)?,
         audio_sha384: audio_digest(encoded)?,
         handoff: None,
     })
@@ -266,15 +311,13 @@ fn audio_details(encoded: &str) -> Option<(String, u64)> {
 // Both handoff requests must project to the same audio template. The user
 // blocks have strictly checked shapes and their text is committed separately.
 // Only copy the envelope, never the base64 input.
-fn context_digest(body: &Value, prefix: &[Value], user: &Value) -> Option<String> {
-    template_digest(body, prefix, user, false)
+enum Template {
+    LegacyIsolated,
+    Http,
+    WebSocket,
 }
 
-fn template_digest(body: &Value, prefix: &[Value], user: &Value, ws: bool) -> Option<String> {
-    project_template(body, prefix, user, ws, 1)
-}
-
-fn project_template(body: &Value, prefix: &[Value], user: &Value, ws: bool, files: usize) -> Option<String> {
+fn template_digest(body: &Value, prefix: &[Value], user: &Value, template: Template) -> Option<String> {
     let mut context = Value::Object(
         body.as_object()?
             .iter()
@@ -289,6 +332,30 @@ fn project_template(body: &Value, prefix: &[Value], user: &Value, ws: bool, file
         .filter(|(k, _)| *k != "content")
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    // A handoff compares text and audio turns. Keep a presence marker
+    // only after validating every user block. Codex also stamps developer
+    // messages on each run. Preserve their content and provenance verbatim.
+    if !matches!(template, Template::LegacyIsolated)
+        && let Some(meta) = last.get_mut(MESSAGE_META)
+    {
+        if !user_provenance(meta, user) {
+            return None;
+        }
+        *meta = Value::Null;
+        for item in &mut items {
+            if item["role"] == "developer" && item["type"] == "message"
+                && let Some(m) = item.get_mut(MESSAGE_META)
+            {
+                if !message_stamp(m) {
+                    return None;
+                }
+                m["turn_id"] = Value::Null;
+                m["create_time"] = Value::Null;
+            }
+        }
+    }
+    // The text-only opening must match a single clip. Ordered prompts retain each slot.
+    let files = user["content"].as_array()?.len().checked_sub(1)?.max(1);
     let mut markers = vec![serde_json::json!({"type":"input_audio"}); files];
     markers.push(serde_json::json!({"type":"input_text"}));
     last.insert("content".into(), Value::Array(markers));
@@ -306,7 +373,7 @@ fn project_template(body: &Value, prefix: &[Value], user: &Value, ws: bool, file
         }
     }
     context["input"] = Value::Array(items);
-    if ws {
+    if matches!(template, Template::WebSocket) {
         // The continuity checker separately binds this ID to the authenticated
         // preceding response (or the empty transport warm-up for turn one).
         if let Some(id) = context.get_mut("previous_response_id") {
@@ -347,10 +414,7 @@ pub(crate) fn opening_text(user: &Value) -> Option<&str> {
     let text = block.get("text")?.as_str()?;
     (user["role"] == "user"
         && user["type"] == "message"
-        && user
-            .as_object()?
-            .keys()
-            .all(|k| matches!(k.as_str(), "type" | "role" | "content" | "id"))
+        && user_message_fields(user)
         && block["type"] == "input_text"
         && block.as_object()?.len() == 2
         && !text.trim().is_empty())
@@ -374,11 +438,19 @@ fn reply_text(reply: &Value) -> Option<&str> {
     };
     let text = block.get("text")?.as_str()?;
     let id = reply.get("id")?.as_str()?.strip_prefix("msg_")?;
+    // Codex labels its own replayed text "unknown". Only the signed first
+    // answer digest can authenticate that text, never this transport stamp.
+    let fields = match reply.get(MESSAGE_META) {
+        None => 6,
+        Some(meta) if meta.as_object()?.len() == 3 && message_stamp(meta)
+            && meta["content_item_kinds"].as_array()?.as_slice() == ["unknown"] => 7,
+        _ => return None,
+    };
     (reply["type"] == "message"
         && reply["role"] == "assistant"
         && reply["status"] == "completed"
         && reply["phase"] == "final_answer"
-        && reply.as_object()?.len() == 6
+        && reply.as_object()?.len() == fields
         && (1..=128).contains(&id.len())
         && id
             .bytes()
@@ -411,7 +483,7 @@ impl Opening {
     fn from_request(body: &Value, items: &[Value], answer: &str) -> Option<Self> {
         let (prefix, user, text) = opening(items)?;
         Some(Self {
-            context: context_digest(body, prefix, user)?,
+            context: template_digest(body, prefix, user, Template::Http)?,
             prompt: digest(text),
             answer: answer.to_owned(),
         })
@@ -424,7 +496,7 @@ impl Opening {
         let encoded = encoded_audio(user)?;
         let replay = Self::from_request(body, start, &digest(reply_text(reply)?))?;
         let (prefix, _, _) = opening(start)?;
-        if &replay != self || context_digest(body, prefix, user)? != self.context {
+        if &replay != self || template_digest(body, prefix, user, Template::Http)? != self.context {
             return None;
         }
         Some(AudioRequest {
@@ -512,6 +584,7 @@ enum WsProgress {
 // compute this state from their independently authenticated requests.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AudioSession {
+    legacy: bool,
     opening: Option<Opening>,
     ws: Option<WsProgress>,
     evidence: Option<AudioRequest>,
@@ -519,10 +592,14 @@ pub(crate) struct AudioSession {
 }
 
 impl AudioSession {
+    pub(crate) fn legacy() -> Self {
+        Self { legacy: true, ..Self::default() }
+    }
+
     fn record_ws(&mut self, index: usize, body: &Value, answer: &str, continuation: bool) -> Option<()> {
         let prior = self.ws.take();
         let (prefix, user, prompt) = ws_input(index, body)?;
-        let template = template_digest(body, prefix, user, true)?;
+        let template = template_digest(body, prefix, user, Template::WebSocket)?;
         match (index, prior) {
             (0, None) => {
                 self.ws = Some(WsProgress::Requested { context: template, answer: answer.to_owned() });
@@ -585,6 +662,24 @@ impl AudioSession {
     ) {
         self.evidence = None;
         self.prompt = None;
+        if self.legacy {
+            if is_isolated(task) {
+                if index == 0 {
+                    self.evidence = body.and_then(|b| {
+                        isolated_commitment(task, host, line, b, Template::LegacyIsolated)
+                    });
+                }
+                return;
+            }
+            // v6 handoffs and ordered prompts rejected typed user and reply items.
+            if body.and_then(|b| b["input"].as_array()).is_some_and(|items| {
+                items.iter().any(|i| i["role"] != "developer" && i.get(MESSAGE_META).is_some())
+            }) {
+                self.opening = None;
+                self.ws = None;
+                return;
+            }
+        }
         if is_prompt(task) {
             if index == 0 && host == "chatgpt.com" && line == WS_ENDPOINT {
                 self.prompt = body.and_then(prompt_commitment).map(|p| p.0);
@@ -631,6 +726,24 @@ impl AudioSession {
 }
 
 impl AudioRequest {
+    pub(crate) fn matches_isolated_turn(
+        &self,
+        task: Option<&str>,
+        host: &str,
+        line: &str,
+        body: &Value,
+        question: &str,
+    ) -> bool {
+        // Before 0.4.25 an isolated turn signed the entire metadata object.
+        // Permit that exact digest on replay only, never for new commitments.
+        body["input"].as_array().and_then(|items| items.last())
+            .and_then(|item| item["content"][1]["text"].as_str())
+            .is_some_and(|text| digest(text) == question)
+            && [Template::Http, Template::LegacyIsolated].into_iter().any(|template| {
+                isolated_commitment(task, host, line, body, template).as_ref() == Some(self)
+            })
+    }
+
     // A selective reveal can contain either turn or both, in any order.
     pub(crate) fn matches_handoff_turn(
         &self,
@@ -649,7 +762,9 @@ impl AudioRequest {
                 return false;
             };
             let context = if index == 0 { &self.context_sha384 } else { &last.context_sha384 };
-            if line != WS_ENDPOINT || template_digest(body, prefix, user, true).as_ref() != Some(context) {
+            if line != WS_ENDPOINT
+                || template_digest(body, prefix, user, Template::WebSocket).as_ref() != Some(context)
+            {
                 return false;
             }
             return match index {
@@ -715,6 +830,22 @@ pub(crate) mod tests {
         let content = req["input"][1]["content"].as_array_mut().unwrap();
         content.insert(1, json!({"type":"input_audio","audio_url":"data:audio/mpeg;base64,YmVsbA=="}));
         req
+    }
+
+    #[test]
+    fn ordered_prompt_checks_the_origin_of_both_clips() {
+        let mut req = ordered_prompt();
+        let user = &mut req["input"][1];
+        user[MESSAGE_META] = json!({
+            "turn_id":"14000000-0000-0000-0000-000000000110",
+            "create_time":12.5,
+            "content_item_kinds":["user.audio","user.audio","user.text"],
+            "content_item_metadata":vec![json!({"provenance":{"type":"user"}}); 3],
+        });
+        let (inputs, _) = prompt_commitment(&req).unwrap();
+        assert_eq!(inputs.attachments.len(), 2);
+        req["input"][1][MESSAGE_META]["content_item_metadata"][1]["provenance"]["type"] = json!("tool");
+        assert!(prompt_commitment(&req).is_none());
     }
 
     #[test]
@@ -794,6 +925,47 @@ pub(crate) mod tests {
         let fourth = json!({"type":"response.create","previous_response_id":"resp_3",
             "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Mark the changes."}]}]});
         [first, audio, third, fourth]
+    }
+
+    #[test]
+    fn codex_audio_metadata_preserves_content_origin_and_call_detection() {
+        let mut turns = continuation_turns();
+        for (index, turn) in turns.iter_mut().enumerate() {
+            let user = turn["input"].as_array_mut().unwrap().last_mut().unwrap();
+            let kinds = if index == 1 { vec!["user.audio", "user.text"] } else { vec!["user.text"] };
+            user[MESSAGE_META] = json!({
+                "turn_id":format!("14000000-0000-0000-0000-{index:012}"),
+                "create_time":100.5 + index as f64,
+                "content_item_kinds":kinds,
+                "content_item_metadata":vec![json!({"provenance":{"type":"user"}}); kinds.len()],
+            });
+        }
+        let task = Some("audio-v4:origins");
+        let mut session = AudioSession::default();
+        let mut gate = FollowUpGuard::for_task(task);
+        for (index, turn) in turns.iter().enumerate() {
+            assert!(gate.accept(&serde_json::to_vec(turn).unwrap()));
+            session.record(index, task, "chatgpt.com", WS_ENDPOINT, Some(turn), &digest("tone"));
+        }
+        assert!(session.evidence(true).is_some());
+        let clip = &turns[1]["input"][0];
+        assert!(prompt_parts(clip).is_some());
+        assert!(opening_text(clip).is_none());
+        for (path, change) in [
+            ("/turn_id", json!("not-an-id")),
+            ("/create_time", json!({})),
+            ("/content_item_kinds/0", json!("user.text")),
+            ("/content_item_metadata/1/provenance/type", json!("tool")),
+            ("/content_item_metadata/0", json!({"provenance":{"type":"user","extra":true}})),
+            ("/content_item_metadata", json!([])),
+        ] {
+            let mut changed = clip.clone();
+            *changed[MESSAGE_META].pointer_mut(path).unwrap() = change;
+            assert!(prompt_parts(&changed).is_none(), "{path}");
+        }
+        let mut added = clip.clone();
+        added[MESSAGE_META]["tool_calls"] = json!([]);
+        assert!(prompt_parts(&added).is_none());
     }
 
     #[test]
@@ -927,6 +1099,27 @@ pub(crate) mod tests {
             s.evidence(true).cloned()
         };
         assert!(check(&second, &first).is_none());
+
+        let mut stamped = second.clone();
+        stamped["input"][2][MESSAGE_META] = json!({
+            "turn_id": "cccccccc-aaaa-4fff-9ddd-afbafcdaecbf",
+            "create_time": 42.75,
+            "content_item_kinds": ["unknown"],
+        });
+        assert_eq!(check(&first, &stamped).as_ref(), Some(&signed));
+        for (field, value) in [
+            ("turn_id", json!("invalid")),
+            ("create_time", json!(null)),
+            ("content_item_kinds", json!(["user.text"])),
+            ("content_item_kinds", json!(["unknown", "unknown"])),
+            ("content_item_metadata", json!([])),
+        ] {
+            let mut altered = stamped.clone();
+            altered["input"][2][MESSAGE_META][field] = value;
+            assert!(check(&first, &altered).is_none());
+        }
+        stamped["input"][2]["content"][0]["text"] = json!("Alternate sample");
+        assert!(check(&first, &stamped).is_none());
         for i in 0..=4 {
             let mut changed = second.clone();
             changed["input"]
@@ -1065,6 +1258,56 @@ pub(crate) mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn typed_context_is_stable_and_replays_existing_isolated_receipts() {
+        let mut body = example();
+        let stamp = |body: &mut Value, n: u8| {
+            let id = format!("00000000-0000-4000-8000-{n:012}");
+            body["input"][0][MESSAGE_META] = json!({
+                "turn_id":id, "create_time":n,
+                "content_item_kinds":["fixture.setting"],
+                "content_item_metadata":[{"provenance":{"type":"fixture"}}],
+            });
+            body["input"][1][MESSAGE_META] = json!({
+                "turn_id":id, "create_time":n,
+                "content_item_kinds":["user.audio","user.text"],
+                "content_item_metadata":vec![json!({"provenance":{"type":"user"}}); 2],
+            });
+        };
+        stamp(&mut body, 1);
+        let task = Some("audio-v1:fixture");
+        let legacy = isolated_commitment(task, "chatgpt.com", ENDPOINT, &body, Template::LegacyIsolated).unwrap();
+        let current = proof(&body).unwrap();
+        let question = digest(body["input"][1]["content"][1]["text"].as_str().unwrap());
+        let verifies = |audio: &AudioRequest, req: &Value| {
+            audio.matches_isolated_turn(task, "chatgpt.com", ENDPOINT, req, &question)
+        };
+        assert_ne!(current, legacy);
+        let mut session = AudioSession::legacy();
+        session.record(0, task, "chatgpt.com", ENDPOINT, Some(&body), "answer");
+        assert_eq!(session.evidence(true), Some(&legacy));
+        session.record(1, task, "chatgpt.com", ENDPOINT, Some(&body), "answer");
+        assert!(session.evidence(true).is_none());
+        assert!(verifies(&legacy, &body));
+        stamp(&mut body, 2);
+        assert_eq!(proof(&body).unwrap(), current);
+        assert!(verifies(&current, &body));
+        assert!(!verifies(&legacy, &body));
+        for (key, value) in [
+            ("turn_id", json!("x")),
+            ("create_time", json!("tomorrow")),
+            ("content_item_kinds", json!(["other"])),
+            ("content_item_metadata", json!([])),
+            ("extra", json!(false)),
+        ] {
+            let mut changed = body.clone();
+            changed["input"][0][MESSAGE_META][key] = value;
+            assert!(!verifies(&current, &changed));
+        }
+        body["input"][0]["content"][0]["text"] = json!("A fresh instruction.");
+        assert!(!verifies(&current, &body));
     }
 
     #[test]

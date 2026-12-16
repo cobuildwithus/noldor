@@ -181,11 +181,13 @@ impl PostgresNullifierConfig {
                 .with_no_client_auth();
         let pool = self.build_pool_config();
         let max_idle_age = MAX_PG_IDLE_AGE.max(self.query_timeout.saturating_mul(2));
-        let manager = Manager::from_config(
-            pg_config,
-            MakeRustlsConnect::new(tls),
-            Self::manager_config(),
-        );
+        // The Rustls connector parses a DNS name even for a Unix socket. Only
+        // skip it when build_pg_config has accepted an explicit TLS opt-out.
+        let manager = if pg_config.get_ssl_mode() == SslMode::Disable {
+            Manager::from_config(pg_config, tokio_postgres::NoTls, Self::manager_config())
+        } else {
+            Manager::from_config(pg_config, MakeRustlsConnect::new(tls), Self::manager_config())
+        };
         Pool::builder(manager)
             .config(pool)
             .runtime(Runtime::Tokio1)
@@ -1178,6 +1180,37 @@ mod tests {
         cfg.ca_cert_path = None;
         cfg.max_conns = 0;
         assert!(cfg.pool().is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fleet_postgres_explicit_plaintext_reaches_unix_socket() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pg-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join(".s.PGSQL.5432");
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let mut cfg = config(&format!(
+            "postgres://fixture@/fixture?host={}&sslmode=disable",
+            dir.display()
+        ));
+        cfg.allow_insecure_tls = true;
+        let pool = cfg.pool()?;
+        let peer = async {
+            let (mut socket, _) = listener.accept().await?;
+            let _len = socket.read_u32().await?;
+            socket.read_u32().await
+        };
+        let startup = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                result = peer => Ok(result?),
+                _ = pool.get() => Err(anyhow!("connection ended before startup")),
+            }
+        })
+        .await;
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        assert_eq!(startup??, 3 << 16, "Postgres protocol 3.0");
         Ok(())
     }
 
