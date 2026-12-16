@@ -373,6 +373,12 @@ Give each recording a distinct task ID, relay port and output directory. Keep th
 
 On graceful shutdown, `noldor relay` exits with status `5` if the local privacy guard rejected a request. Discard that recording and leave it out of automatic retries. A client may otherwise see only a closed socket. Exit status alone never proves that a recording was verified.
 
+### Single-use prompts
+
+For a fresh WebSocket question use `--task-id prompt-v1:<64 lowercase hex digits>` with a PostgreSQL-backed verifier enforcing task uniqueness. Send one or two inline MPEG audio inputs in order, then one text input. A single empty Codex warm-up is allowed. A shared task entry is committed before generation across all accounts, in addition to normal account quota enforcement. A lost response consumes the task. Do not retry a generation.
+
+The optional summary field `prompt_inputs` contains a normalized context SHA-384, an ordered list of media types, SHA-384 digests and decoded lengths, and `single_use: true`. A relying party must pin the signer, task, context, question, output and each file's position and provenance. The verifier never infers a file's origin from its digest. Existing audio handoff and review protocols are unchanged.
+
 Starting with 0.4.21, status `6` means the verifier withheld a response. The refusal keeps its cause private. Do not infer a rate limit, replay the turn or publish a partial review. Check whether the service accepted the submission before releasing the reservation.
 
 For parallel audio reviews, space out client startup and follow-up turns across the account. A recording provider cooldown should pause new downloads while sessions with attached audio finish. An account usage limit should stop new model requests, including follow-ups.
@@ -457,7 +463,7 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.21` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.23` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
 | **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
 

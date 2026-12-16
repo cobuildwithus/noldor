@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.23] - 2026-12-16
+
+- Support one single-use WebSocket prompt with ordered MPEG attachments, a durable cross-account task check and an independently verifiable summary and reveal. Existing receipt fields and daemon messages retain their wire format.
+
 ## [0.4.21] - 2026-12-15
 
 - Release large WebSocket request buffers earlier when signing deferred session summaries. Signed per-turn receipts retain the original bytes.

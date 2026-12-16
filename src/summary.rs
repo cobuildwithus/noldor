@@ -2287,6 +2287,9 @@ pub struct NoldorSummaryReceipt {
     /// Only for opted-in audio requests, including handoffs and text follow-ups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_request: Option<crate::audio_request::AudioRequest>,
+    /// Opt-in single-use prompt. Keep last for signing compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_inputs: Option<crate::audio_request::PromptInputs>,
 }
 
 /// [`NoldorSummaryReceipt`] signed with BOTH `ML-DSA-87` (FIPS 204) AND `SLH-DSA-SHA2-256f`
@@ -2383,6 +2386,25 @@ impl SignedSummaryReceipt {
         let merkle_root_sha384 = decode_sha384_hex(&self.payload.transcript_merkle_root_sha384)
             .context("invalid transcript_merkle_root_sha384 in summary receipt")?;
 
+        let task = self.payload.task_id.as_deref();
+        if let Some(inputs) = &self.payload.prompt_inputs {
+            if !crate::audio_request::is_prompt(task) || self.payload.audio_request.is_some()
+                || !inputs.single_use || !(1..=2).contains(&inputs.attachments.len())
+                || self.payload.host != "chatgpt.com" || self.payload.pure_single_user_turn
+                || self.payload.turns_count != 1 || self.payload.account_nullifier_sha384.is_none()
+            {
+                bail!("inconsistent single-use prompt summary");
+            }
+            decode_sha384_hex(&inputs.context_sha384).context("invalid prompt context digest")?;
+            for attachment in &inputs.attachments {
+                if attachment.media_type != "audio/mpeg" || attachment.bytes == 0 {
+                    bail!("invalid prompt attachment");
+                }
+                decode_sha384_hex(&attachment.sha384).context("invalid prompt attachment digest")?;
+            }
+        } else if task.is_some_and(|id| id.starts_with("prompt-v1:")) {
+            bail!("missing single-use prompt inputs");
+        }
         if let Some(audio) = &self.payload.audio_request {
             let task = self.payload.task_id.as_deref();
             let shape_ok = if let Some(handoff) = &audio.handoff {
@@ -3905,7 +3927,9 @@ fn verify_turns_against_summary(
             turn.merkle_proof.leaf_index,
             &mut total_decoded_body_bytes,
         )?;
-        if summary.payload.tool_calls_seen == Some(false) || summary.payload.audio_request.is_some() {
+        if summary.payload.tool_calls_seen == Some(false) || summary.payload.audio_request.is_some()
+            || summary.payload.prompt_inputs.is_some()
+        {
             // Leaves commit the wire bodies but carry no encoding or framing headers.
             let mut decoded = req_bytes;
             for _ in 0..crate::http::MAX_CONTENT_ENCODING_LAYERS {
@@ -3922,7 +3946,14 @@ fn verify_turns_against_summary(
             }
             let request = crate::policy::parse_json_value_no_duplicate_keys(&decoded)
                 .with_context(|| format!("inspect revealed request for turn #{idx}"))?;
-            if let Some(expected) = &summary.payload.audio_request
+            if let Some(inputs) = &summary.payload.prompt_inputs {
+                let answer = Zeroizing::new(crate::protocol::extract_assistant_text_from_response(&resp_bytes));
+                if !crate::audio_request::prompt_reveal(
+                    &turn.leaf.request_line, &request, inputs, &summary.payload.initial_prompt_sha384,
+                ) || hex::encode(sha384_bytes(answer.as_bytes())) != summary.payload.final_output_sha384 {
+                    bail!("revealed turn #{idx} does not match the signed prompt");
+                }
+            } else if let Some(expected) = &summary.payload.audio_request
                 && expected.handoff.is_some()
             {
                 let answer = Zeroizing::new(crate::protocol::extract_assistant_text_from_response(&resp_bytes));
@@ -14507,6 +14538,7 @@ pub(crate) mod tests {
             strict_body_zk_all_turns: Some(true),
             tool_calls_seen: None,
             audio_request: None,
+            prompt_inputs: None,
             tools_seen: Some(false),
             commit_before_decrypt: true,
             verifier_require_commit_before_decrypt: true,
@@ -14639,6 +14671,56 @@ pub(crate) mod tests {
         handoff.audio_prompt_sha384 = "f".repeat(96);
         let changed = SignedSummaryReceipt::sign(payload, &keys)?;
         assert!(verify_revealed_turns(&changed, &bundle, Some(&vk)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_inputs_bind_order_size_question_and_answer() -> Result<()> {
+        let keys = PqDualKeypair::generate()?;
+        let vk = keys.verifying_key();
+        let request = crate::audio_request::tests::ordered_prompt();
+        let (inputs, text) = crate::audio_request::prompt_commitment(&request).unwrap();
+        let response = serde_json::json!({"type":"response.completed","response":{
+            "id":"resp_1","model":"test-model","status":"completed",
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Pulse"}]}]
+        }});
+        let mut entry = make_turn_entry(1, &serde_json::to_vec(&request)?, &serde_json::to_vec(&response)?);
+        entry.leaf.request_line = "WS /backend-api/codex/responses HTTP/1.1".into();
+        let root = compute_merkle_root_sha384(&[compute_turn_leaf_sha384(&entry.leaf)]);
+        let mut payload = make_sample_summary(1, root, Some(text), Some("Pulse"));
+        payload.host = "chatgpt.com".into();
+        payload.task_id = Some(format!("prompt-v1:{}", "c".repeat(64)));
+        payload.pure_single_user_turn = false;
+        payload.assurance_tier = AssuranceTier::ApiProvenance;
+        payload.tool_calls_seen = Some(false);
+        payload.initial_prompt_text = None;
+        payload.final_output_text = None;
+        payload.prompt_inputs = Some(inputs);
+        let archive = LocalAuditArchive {
+            version: LOCAL_AUDIT_ARCHIVE_VERSION,
+            conn_id: payload.conn_id,
+            host: payload.host.clone(),
+            turns: vec![entry],
+        };
+        let signed = SignedSummaryReceipt::sign(payload.clone(), &keys)?;
+        let bundle = reveal_turns_from_archive(&signed, &archive, &[1])?;
+        assert_eq!(verify_revealed_turns(&signed, &bundle, Some(&vk))?, 1);
+        for change in 0..8 {
+            let mut bad = payload.clone();
+            let evidence = bad.prompt_inputs.as_mut().unwrap();
+            match change {
+                0 => evidence.attachments.swap(0, 1),
+                1 => evidence.attachments[0].bytes += 1,
+                2 => evidence.single_use = false,
+                3 => bad.prompt_inputs = None,
+                4 => bad.task_id = Some("another-task".into()),
+                5 => bad.initial_prompt_sha384 = "f".repeat(96),
+                6 => bad.final_output_sha384 = "e".repeat(96),
+                _ => bad.turns_count = 2,
+            }
+            let altered = SignedSummaryReceipt::sign(bad, &keys)?;
+            assert!(verify_revealed_turns(&altered, &bundle, Some(&vk)).is_err());
+        }
         Ok(())
     }
 

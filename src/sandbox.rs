@@ -4877,6 +4877,7 @@ pub struct PiiGuard {
     home_paths: Vec<(String, String)>,
     scrub_local_paths: bool,
     audio_handoff: bool,
+    prompt_inputs: bool,
 }
 
 impl PiiGuard {
@@ -4898,7 +4899,14 @@ impl PiiGuard {
             home_paths: home_path_patterns(detect_personal_home_prefixes()),
             scrub_local_paths: true,
             audio_handoff: false,
+            prompt_inputs: false,
         }
+    }
+
+    /// Apply the same wrapper removal to isolated ordered audio prompts.
+    pub fn with_prompt_inputs(mut self, enabled: bool) -> Self {
+        self.prompt_inputs = enabled;
+        self
     }
 
     /// Recognize the initial Codex instruction wrapper on both audio-v2 turns.
@@ -6810,6 +6818,8 @@ impl PiiGuard {
         };
         if self.audio_handoff {
             crate::audio_request::opening_text(user)?;
+        } else if self.prompt_inputs {
+            crate::audio_request::prompt_parts(user)?;
         } else {
             crate::audio_request::encoded_audio(user)?;
         }
