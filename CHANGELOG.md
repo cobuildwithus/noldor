@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.27] - 2026-12-16
+
+- Evaluate dense numerical scripts within the existing 1,500-byte, 48-statement and 32-result limits. Counting Python syntax tree nodes could reject valid programs because operators and variable references introduce extra nodes. The worker and offline interpreter still accept only the restricted scalar language. Previously accepted programs produce identical bytes.
+
 ## [0.4.26] - 2026-12-16
 
 - Stop a managed provider run as soon as a connection fails its audit. A later retry cannot repair the earlier connection. Keep the first failure reason and continue to allow retries after a clean audit. The verifier protocol, signed receipts and standalone relay are unchanged.

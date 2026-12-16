@@ -450,7 +450,7 @@ Starting in 0.4.20, a verifier can evaluate public numerical scripts and sign th
 
 Install the interpreter from the same build (`noldor review-runner` prints the exact bytes) at `/usr/local/lib/noldor/review_math.py` with a system Python 3.10 or later. Run the [service](scripts/noldor-review-worker.service) under a dedicated `noldor-review` user and group. Give the verifier supplementary membership in that group. Keep the worker isolated from credentials, signing keys and the network. Start it before the verifier and add `--review-worker /run/noldor-review/worker.sock` to the verifier options. This also enables public HTTPS artifacts. Without the worker, numerical requests fail closed.
 
-The `python-math-v1` interpreter walks a restricted Python syntax tree. It supports scalar assignments, arithmetic, selected math functions and list statistics, followed by a single print of up to 32 numbers. It accepts up to 1,500 printable ASCII bytes including line feeds. Numbers use floating-point arithmetic and the JSON result rounds to 12 significant digits. The interpreter never passes the script to Python for execution. Keep scripts public and free of personal information.
+The `python-math-v1` interpreter walks a restricted Python syntax tree. It supports up to 47 scalar assignments using arithmetic, selected math functions and list statistics, followed by a single print of up to 32 numbers. It accepts up to 1,500 printable ASCII bytes including line feeds. Numbers use floating-point arithmetic and the JSON result rounds to 12 significant digits. The interpreter never passes the script to Python for execution. Keep scripts public and free of personal information.
 
 ```sh
 printf 'n=12+16\nprint(n,sqrt(49))' > calculation.py

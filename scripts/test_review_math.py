@@ -42,6 +42,14 @@ class MathTest(unittest.TestCase):
                     process.terminate()
                 process.wait(timeout=15)
 
+    def test_dense_script_within_statement_and_byte_limits(self):
+        # A short expression can have many parser nodes, including repeated
+        # operator and name context markers. They do not represent more work.
+        script = b"x=1\n" + b"x=x+2-1+4-3+6-5+8-7\n" * 46 + b"print(x,x/4)"
+        self.assertEqual(worker.calculate(script.ljust(1500)), b"[185.0,46.25]")
+        with self.assertRaises(ValueError):
+            worker.calculate(b"x=1\n" + script)
+
     def test_reject_non_numeric_and_resource_expansion(self):
         for program in [b"", b"x=1", b"print()", b"print(1/0)", b"print(1e300**2)",
                         b"print(True)", b"import math\nprint(5)", b"print(x.y)",

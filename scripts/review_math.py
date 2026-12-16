@@ -26,8 +26,10 @@ def calculate(script):
     if not re.fullmatch(rb"[ -~\n]{1,1500}", script):
         raise ValueError("invalid script bytes")
     tree = ast.parse(script.decode("ascii"))
-    if not 1 <= len(tree.body) <= 48 or sum(1 for _ in ast.walk(tree)) > 768:
-        raise ValueError("script too large")
+    # Bound the source and number of statements, independent of how Python
+    # represents operators and variable references in its syntax tree.
+    if not 1 <= len(tree.body) <= 48:
+        raise ValueError("expected 1 to 48 statements")
     variables = {"pi": math.pi, "e": math.e}
 
     def scalar(node):
