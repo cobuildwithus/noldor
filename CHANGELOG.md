@@ -5,6 +5,14 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.4.20] - 2026-12-15
+
+- Add opt-in numerical review receipts with an isolated worker, a bounded interpreter and exact input and output hashes. Use `noldor review-runner` to reproduce the calculations offline.
+- Count successful local calculations as signed artifacts even though they open no public HTTPS connections. Give them a separate queue so downloads cannot block calculations.
+- Recognize linked paper review turns with the same limits on passive transport metadata as the initial reading.
+
 ## [0.4.19] - 2026-12-15
 
 - Report tool activity for Westmarch paper reviews when Codex sends a tool catalog, an empty setup turn or passive moderation events. Unknown data still leaves the verdict undecided. A tool call still takes precedence. Receipt formats and verifier protocol v6 are unchanged.

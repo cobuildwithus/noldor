@@ -348,8 +348,11 @@ enum Cmd {
     /// Run the persistent Post-Quantum Verifier daemon (`ML-DSA-87 + SLH-DSA-SHA2-256f`).
     Verifier(VerifierArgs),
 
-    /// Fetch a public HTTPS artifact and verify a signed receipt for its exact bytes.
+    /// Fetch a public HTTPS artifact or run a numerical review script and verify the signed result.
     Fetch(FetchArgs),
+
+    /// Print the offline python-math-v1 replay program, without running any code.
+    ReviewRunner,
 
     /// Verify a public artifact receipt and optional output file offline.
     VerifyArtifact {
@@ -398,7 +401,7 @@ enum Cmd {
 
 #[derive(clap::Args)]
 struct FetchArgs {
-    /// A public HTTPS URL. The full URL is signed and disclosed, including its query.
+    /// Public HTTPS URL or base64:SCRIPT for inline-script-v1. This entire field is signed and disclosed.
     #[arg(long)]
     source: String,
     /// Bind the proof to a caller-assigned task. Defaults to a fresh random ID.
@@ -431,6 +434,9 @@ struct VerifierArgs {
     /// Enable artifacts and use a separate Unix socket worker for audio conversion.
     #[arg(long)]
     artifact_worker: Option<PathBuf>,
+    /// Enable numerical script receipts using an isolated python-math-v1 worker socket.
+    #[arg(long)]
+    review_worker: Option<PathBuf>,
     #[command(flatten)]
     fleet: FleetOptions,
     /// TCP listen address for Relay daemon connections.
@@ -877,6 +883,10 @@ async fn run_cli(cli: Cli) -> Result<()> {
             }
             result => result,
         },
+        Cmd::ReviewRunner => {
+            print!("{}", include_str!("../scripts/review_math.py"));
+            Ok(())
+        }
         Cmd::ArtifactWorker { socket } => noldor::artifact::codec::serve(&socket).await,
         Cmd::VerifyArtifact {
             receipt,
@@ -1745,6 +1755,7 @@ async fn cmd_verifier(args: VerifierArgs) -> Result<()> {
     let VerifierArgs {
         artifacts,
         artifact_worker,
+        review_worker,
         mut fleet,
         listen,
         key_file,
@@ -1857,8 +1868,10 @@ async fn cmd_verifier(args: VerifierArgs) -> Result<()> {
         .with_model_policy(model_policy.clone())
         .with_zero_retention(summary_only)
         .with_redact_summary_text(redact_summary_text);
-    if artifacts || artifact_worker.is_some() {
-        config = config.with_artifact(Arc::new(noldor::artifact::Config::new(artifact_worker)));
+    if artifacts || artifact_worker.is_some() || review_worker.is_some() {
+        config = config.with_artifact(Arc::new(
+            noldor::artifact::Config::new(artifact_worker).with_review_worker(review_worker),
+        ));
     }
     if fleet.prewarm_qs1_cots > noldor::protocol::MAX_PREWARM_QS1_COTS
         || fleet.prewarm_qs2_cots > noldor::protocol::MAX_PREWARM_QS2_COTS
