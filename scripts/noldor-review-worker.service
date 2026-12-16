@@ -30,7 +30,8 @@ RestrictRealtime=yes
 LockPersonality=yes
 LimitCORE=0
 MemoryMax=64M
-TasksMax=2
+# Startup runs the worker and a readiness shell with a sleep subprocess.
+TasksMax=4
 
 [Install]
 WantedBy=multi-user.target

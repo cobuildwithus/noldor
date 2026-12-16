@@ -19,12 +19,16 @@ jobs:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
+    # Use the same glibc baseline as the verifier on both native Linux runners.
+    container: ${{ startsWith(matrix.runner, 'ubuntu-') && 'rust:1.97-bookworm' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.97.0
+        if: runner.os == 'macOS'
       - name: Build and package native CLI
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -33,6 +37,7 @@ jobs:
           cargo build --release --locked --bin noldor
           version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
           test "$(target/release/noldor --version)" = "noldor $version"
+          target/release/noldor review-runner | cmp - scripts/review_math.py
           tar -czf "noldor-v$version-$TARGET.tar.gz" -C target/release noldor
       - uses: actions/upload-artifact@v4
         with:
