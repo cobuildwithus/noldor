@@ -390,6 +390,8 @@ For audio follow-ups and single-use prompts the relay can repeat the initial Web
 
 Give each recording a distinct task ID, relay port and output directory. Keep the turns for one recording in order on its own connection. Bound the number of active recordings by the service and account limits. Drain running sessions before renewing shared access.
 
+A failed response write or flush to the local client stops `noldor run` with `response_delivery_failed`. A standalone relay keeps serving other clients and reports the failure at shutdown. A signed upstream response can still exist even when the local agent missed part of it. Discard the interrupted run.
+
 On graceful shutdown, `noldor relay` exits with status `5` if the local privacy guard rejected a request. Discard that recording and leave it out of automatic retries. A client may otherwise see only a closed socket. For `prompt-v1:` and `audio-v1:` through `audio-v4:` in summary-only mode, the relay also exits with an error if a session starts without producing the required proof. A signed partial transcript can still exist. Always verify the signature, task and required evidence.
 
 ### Single-use prompts
