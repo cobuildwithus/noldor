@@ -82,8 +82,8 @@ use noldor::{
     },
     proxy_protocol::{IpCidr, canonicalize_ip, parse_proxy_v2_header, per_ip_bucket_key},
     sandbox::{
-        AgyPromptTooLong, CleanWorkspace, CommandRunOptions, MAX_AGY_PROMPT_ARG_BYTES,
-        PROMPT_STDIN_THRESHOLD, PiiAuditReport, PiiGuard, PiiMode, StagedCredentialSecret,
+        AgyPromptTooLong, CleanWorkspace, CommandRunOptions, PROMPT_STDIN_THRESHOLD,
+        PiiAuditReport, PiiGuard, PiiMode, StagedCredentialSecret,
         build_agy_command_with_run_options, build_claude_command_with_run_options,
         build_codex_command_with_run_options, gunzip_bounded, is_zstd_frame_magic,
         validate_cli_model_arg, validate_extra_args,
@@ -12320,32 +12320,47 @@ fn is_summary_eligible_primary_receipt(rcpt: &NoldorReceipt) -> bool {
 }
 
 // Inspect only the audited stream. Keep provider text out of the structured diagnostic.
-fn codex_login_failed(
+fn login_failure(
     provider: RunProvider,
     exit_code: i32,
     completed_turn: bool,
     stderr: Option<&[u8]>,
-) -> bool {
-    provider == RunProvider::Codex
-        && exit_code != 0
-        && !completed_turn
-        && stderr.is_some_and(|bytes| {
-            bytes.split(|&b| b == b'\n').any(|line| {
-                let Ok(line) = std::str::from_utf8(line) else {
-                    return false;
-                };
-                (line.contains("codex_login::auth")
+) -> Option<&'static str> {
+    if exit_code == 0 || completed_turn {
+        return None;
+    }
+    stderr?.split(|&b| b == b'\n').find_map(|bytes| {
+        let line = std::str::from_utf8(bytes).ok()?;
+        match provider {
+            RunProvider::Agy
+                if line.contains("Authentication timed out")
+                    || line.contains("authentication timed out") =>
+            {
+                Some("agy_login_timeout")
+            }
+            RunProvider::Codex
+                if (line.contains("codex_login::auth")
                     && line.contains("refresh")
                     && line.contains("status=401"))
                     || (line.starts_with("ERROR:")
                         && line.contains("token")
                         && line.contains("refresh")
-                        && line.contains("sign in"))
-            })
-        })
+                        && line.contains("sign in")) =>
+            {
+                Some("codex_login_failed")
+            }
+            _ => None,
+        }
+    })
 }
 
 fn diagnostic_for(text: &str) -> (&'static str, &'static str) {
+    if text == "agy_login_timeout" {
+        return (
+            "agy_login_timeout",
+            "Run `agy --model gemini-4-neon-xhigh --effort xhigh models` to check Antigravity sign-in before starting another run.",
+        );
+    }
     if text == "codex_login_failed" {
         return (
             "codex_login_failed",
@@ -12381,7 +12396,7 @@ fn provider_prompt_requires_stdin(provider: RunProvider, prompt: &str) -> bool {
     match provider {
         RunProvider::Codex => noldor::sandbox::codex_prompt_requires_stdin(prompt),
         RunProvider::Claude => prompt.len() > PROMPT_STDIN_THRESHOLD,
-        RunProvider::Agy => false,
+        RunProvider::Agy => noldor::sandbox::agy_prompt_requires_stdin(prompt),
     }
 }
 
@@ -12443,7 +12458,7 @@ fn read_prompt_source(
         let mut bytes = Vec::new();
         if provider == RunProvider::Agy {
             reader
-                .take(MAX_AGY_PROMPT_ARG_BYTES as u64 + 1)
+                .take(noldor::sandbox::MAX_AGY_PROMPT_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)?;
             AgyPromptTooLong::check(bytes.len())?;
         } else {
@@ -13656,7 +13671,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     let mut final_cli_output = audited_child.cli_output;
     let cli_output_redacted = audited_child.cli_output_redacted;
 
-    let login_failed = codex_login_failed(
+    let login_error = login_failure(
         provider,
         exit_code,
         produced_any || audits.iter().any(|audit| audit.turns_completed > 0),
@@ -13716,8 +13731,11 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
             .find(|(code, _)| *code != "run_failed")
         {
             (code, "verifier rejected the turn")
-        } else if login_failed && sybil_errs.is_empty() && policy_errs.is_empty() {
-            ("codex_login_failed", "Codex could not refresh its sign-in")
+        } else if let Some(code) = login_error
+            && sybil_errs.is_empty()
+            && policy_errs.is_empty()
+        {
+            (code, "provider sign-in did not complete")
         } else if !anti_body_tamper_ok || has_incomplete_response_audit {
             ("audit_failed", "one or more connections failed verification")
         } else if saw_retryable.load(Ordering::Relaxed)
@@ -13851,8 +13869,10 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
             sybil_errs.format_joined()
         );
     }
-    if let Some(("codex_login_failed", reason, hint)) = diagnostic {
-        bail!("codex_login_failed. {reason}. {hint}");
+    if let Some((code, reason, hint)) = diagnostic
+        && Some(code) == login_error
+    {
+        bail!("{code}. {reason}. {hint}");
     }
     if !policy_errs.is_empty() || policy_verified == Some(false) {
         bail!(
@@ -14873,8 +14893,15 @@ mod tests {
     }
 
     #[test]
-    fn v041_audit_agy_prompt_limit_precedes_run_setup() -> Result<()> {
-        let at_limit = "é".repeat(MAX_AGY_PROMPT_ARG_BYTES / 2);
+    fn agy_prompts_switch_to_stdin_and_reject_truncation_before_setup() -> Result<()> {
+        use noldor::sandbox::{MAX_AGY_PROMPT_ARG_BYTES, MAX_AGY_PROMPT_BYTES};
+        let short = "é".repeat(MAX_AGY_PROMPT_ARG_BYTES / 2);
+        assert!(!provider_prompt_requires_stdin(RunProvider::Agy, &short));
+        assert!(provider_prompt_requires_stdin(
+            RunProvider::Agy,
+            &(short + "x")
+        ));
+        let at_limit = "λ".repeat(MAX_AGY_PROMPT_BYTES / 2);
         let over = format!("{at_limit}x");
         let stdin_prompt = |provider, value: &str| {
             read_prompt_source(provider, Some("-".into()), None, value.as_bytes())
@@ -14882,17 +14909,20 @@ mod tests {
         assert_eq!(stdin_prompt(RunProvider::Agy, &at_limit)?, at_limit);
         let dir = CleanWorkspace::prepare_empty()?;
         let path = dir.workdir().join("long-prompt.txt");
+        std::fs::write(&path, &at_limit)?;
+        assert_eq!(
+            read_run_prompt(RunProvider::Agy, None, Some(path.clone()))?,
+            at_limit
+        );
         std::fs::write(&path, &over)?;
         for err in [
             stdin_prompt(RunProvider::Agy, &over).unwrap_err(),
             read_run_prompt(RunProvider::Agy, None, Some(path)).unwrap_err(),
             read_run_prompt(RunProvider::Agy, Some(over.clone()), None).unwrap_err(),
+            follow_up::validate(RunProvider::Agy, "seed", std::slice::from_ref(&over)).unwrap_err(),
         ] {
             assert!(err.is::<AgyPromptTooLong>());
-            let message = format!("{err:#}");
-            for detail in ["-p=", "64 KiB", "--provider claude", "--provider codex"] {
-                assert!(message.contains(detail));
-            }
+            assert!(format!("{err:#}").contains("190000"));
         }
         for provider in [RunProvider::Codex, RunProvider::Claude] {
             assert_eq!(stdin_prompt(provider, &over)?, over);
@@ -14967,23 +14997,36 @@ mod tests {
     }
 
     #[test]
-    fn codex_login_failure_requires_a_failed_run_before_the_first_turn() {
-        let stderr = Some(&b"codex_login::auth refresh rejected status=401 fixture_marker"[..]);
-        assert!(codex_login_failed(RunProvider::Codex, 1, false, stderr));
-        assert!(!codex_login_failed(RunProvider::Claude, 1, false, stderr));
-        assert!(!codex_login_failed(RunProvider::Codex, 0, false, stderr));
-        assert!(!codex_login_failed(RunProvider::Codex, 1, true, stderr));
-        assert!(!codex_login_failed(RunProvider::Codex, 1, false, None));
-        assert!(!codex_login_failed(
-            RunProvider::Codex,
-            1,
-            false,
-            Some(b"unrelated status=401")
-        ));
-        let (code, hint) = diagnostic_for("codex_login_failed");
-        assert_eq!(code, "codex_login_failed");
-        assert!(hint.contains("codex login") && hint.contains("--source-profile"));
-        assert!(!hint.contains("fixture_marker"));
+    fn login_failure_requires_a_failed_run_before_the_first_turn() {
+        for (provider, marker, code, help) in [
+            (
+                RunProvider::Codex,
+                "codex_login::auth refresh rejected status=401 fixture_marker",
+                "codex_login_failed",
+                "codex login",
+            ),
+            (
+                RunProvider::Agy,
+                "Fixture: Authentication timed out during startup. fixture_marker",
+                "agy_login_timeout",
+                "--effort xhigh models",
+            ),
+        ] {
+            let stderr = Some(marker.as_bytes());
+            assert_eq!(login_failure(provider, 1, false, stderr), Some(code));
+            assert_eq!(login_failure(RunProvider::Claude, 1, false, stderr), None);
+            assert_eq!(login_failure(provider, 0, false, stderr), None);
+            assert_eq!(login_failure(provider, 1, true, stderr), None);
+            assert_eq!(login_failure(provider, 1, false, None), None);
+            assert_eq!(
+                login_failure(provider, 1, false, Some(b"unrelated status=401")),
+                None
+            );
+            let (actual, hint) = diagnostic_for(code);
+            assert_eq!(actual, code);
+            assert!(hint.contains(help));
+            assert!(!hint.contains("fixture_marker"));
+        }
     }
 
     #[tokio::test]

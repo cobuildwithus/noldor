@@ -245,6 +245,8 @@ On shutdown the verifier stops accepting new connections and gives existing conn
   --prompt "Explain post-quantum ML-KEM in two sentences."
 ```
 
+Use `--prompt-file` or `--prompt -` for long inputs. Noldor sends Antigravity prompts over 64 KiB through standard input as text. Each prompt, including a follow-up, may contain up to 190,000 UTF-8 bytes. This leaves room for the metadata Antigravity adds before sending the request. For longer inputs use Claude Code or Codex.
+
 With neither `--verifier` nor `--westmarch`, Noldor creates a temporary local verifier for testing. Even if `all_receipts_verified` is true, a receipt with `ephemeral_verifier: true` in the run report cannot be used for Westmarch attestation. Choose the signer before starting work.
 
 #### Westmarch research

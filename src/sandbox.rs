@@ -8884,18 +8884,26 @@ pub fn codex_prompt_requires_stdin(prompt: &str) -> bool {
     prompt == "-" || prompt.len() > PROMPT_STDIN_THRESHOLD
 }
 
+/// Above this size AGY receives UTF-8 text on stdin instead of a single argument.
 pub const MAX_AGY_PROMPT_ARG_BYTES: usize = 64 * 1024;
+/// AGY truncates the wrapped user message at 192,000 bytes. Reserve 2,000 for
+/// provider-added metadata and settings so a valid signature covers the whole input.
+pub const MAX_AGY_PROMPT_BYTES: usize = 190_000;
+
+pub fn agy_prompt_requires_stdin(prompt: &str) -> bool {
+    prompt.len() > MAX_AGY_PROMPT_ARG_BYTES
+}
 
 #[derive(Debug)]
 pub struct AgyPromptTooLong;
 
 impl AgyPromptTooLong {
-    pub const REASON: &str = "AGY passes the prompt in a single -p= argument limited to 64 KiB";
+    pub const REASON: &str = "AGY prompts are limited to 190000 UTF-8 bytes to avoid truncation";
     pub const REMEDIATION: &str =
-        "Shorten the prompt or use --provider claude or --provider codex to stream it over stdin.";
+        "Use --provider claude or --provider codex to send a longer prompt intact.";
 
     pub fn check(bytes: usize) -> Result<()> {
-        if bytes > MAX_AGY_PROMPT_ARG_BYTES {
+        if bytes > MAX_AGY_PROMPT_BYTES {
             return Err(Self.into());
         }
         Ok(())
@@ -9489,6 +9497,7 @@ struct AgyFlags<'a> {
     model: Option<Cow<'a, str>>,
     effort: Option<ReasoningEffort>,
     has_settings: bool,
+    non_text_input: bool,
 }
 
 // AGY accepts both -flag and --flag, with the last value winning. Resolve generated
@@ -9502,6 +9511,7 @@ fn resolve_agy_flags<'a>(
         model: model.map(Cow::Borrowed),
         effort: requested,
         has_settings: false,
+        non_text_input: false,
     };
     let mut agreed_effort = None;
     let mut check_effort = |effort: ReasoningEffort, source: &'static str| -> Result<()> {
@@ -9582,7 +9592,8 @@ fn resolve_agy_flags<'a>(
                 check_effort(effort, "extra_args --effort")?;
                 flags.effort = None; // The caller already supplied the flag.
             }
-            "settings" | "output-format" | "input-format" | "print-timeout" => {
+            "input-format" => flags.non_text_input |= value()? != "text",
+            "settings" | "output-format" | "print-timeout" => {
                 flags.has_settings |= name == "settings";
                 if inline.is_none() {
                     args.next();
@@ -9597,6 +9608,8 @@ fn resolve_agy_flags<'a>(
 /// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) with explicit runner
 /// options. Claude and the default model take an explicit effort flag. Neon uses
 /// both the model suffix and the explicit flag. Other models use the suffix alone.
+/// When [`agy_prompt_requires_stdin`] is true, pipe the exact prompt to the child
+/// and close stdin. No prompt text is added to the argument list in that case.
 pub fn build_agy_command_with_run_options(
     workspace: &CleanWorkspace,
     proxy_url: &str,
@@ -9606,9 +9619,6 @@ pub fn build_agy_command_with_run_options(
     extra_args: &[String],
     options: CommandRunOptions<'_>,
 ) -> Result<tokio::process::Command> {
-    if let Some(prompt) = prompt {
-        AgyPromptTooLong::check(prompt.len())?;
-    }
     if !options.allow_unsafe_extra_args {
         validate_extra_args("agy", extra_args)?;
     }
@@ -9620,6 +9630,12 @@ pub fn build_agy_command_with_run_options(
     }
 
     let flags = resolve_agy_flags(model, options.reasoning_effort, extra_args)?;
+    if let Some(prompt) = prompt {
+        AgyPromptTooLong::check(prompt.len())?;
+        if flags.non_text_input && agy_prompt_requires_stdin(prompt) {
+            bail!("AGY prompts over 64 KiB require --input-format=text");
+        }
+    }
     if !options.allow_tools && flags.has_settings {
         bail!(
             "conflicting AGY settings: --settings/-settings in extra_args cannot override no-tools mode (pass --allow-tools to customize AGY settings)"
@@ -9661,7 +9677,11 @@ pub fn build_agy_command_with_run_options(
     }
 
     if let Some(p) = prompt {
-        cmd.arg(format!("-p={p}"));
+        if agy_prompt_requires_stdin(p) {
+            cmd.arg("--input-format=text");
+        } else {
+            cmd.arg(format!("-p={p}"));
+        }
     }
 
     cmd.args(extra_args);
@@ -20866,6 +20886,47 @@ mod tests {
 
         drop(ws);
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn agy_long_prompt_uses_text_stdin_and_keeps_headless_settings() -> Result<()> {
+        let ws = CleanWorkspace::prepare_empty()?;
+        let large = "λ".repeat(MAX_AGY_PROMPT_ARG_BYTES / 2 + 1);
+        let build = |extra: &[String], tools| {
+            build_agy_command_with_options(
+                &ws,
+                "http://localhost",
+                Path::new("fixture.pem"),
+                None,
+                Some(&large),
+                extra,
+                tools,
+            )
+        };
+        for (tools, settings) in [
+            (false, AGY_NO_TOOLS_SETTINGS),
+            (true, AGY_HEADLESS_ALLOW_TOOLS_SETTINGS),
+        ] {
+            let cmd = build(&[], tools)?;
+            let args: Vec<_> = cmd
+                .as_std()
+                .get_args()
+                .map(|s| s.to_str().unwrap())
+                .collect();
+            assert!(args.contains(&"--input-format=text"));
+            assert!(args.contains(&format!("--settings={settings}").as_str()));
+            assert_eq!(args.contains(&"--sandbox"), !tools);
+            assert!(args.iter().all(|arg| !arg.contains('λ')));
+        }
+        build(&["-input-format".into(), "text".into()], false)?;
+        for args in [
+            vec!["--input-format=stream-json".into()],
+            vec!["-input-format".into(), "stream-json".into()],
+        ] {
+            let error = build(&args, false).unwrap_err();
+            assert!(error.to_string().contains("--input-format=text"));
+        }
+        Ok(())
     }
 
     #[test]

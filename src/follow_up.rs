@@ -18,6 +18,9 @@ pub(super) fn validate(provider: RunProvider, first: &str, rest: &[String]) -> R
         "too many follow-ups"
     );
     for text in std::iter::once(first).chain(rest.iter().map(String::as_str)) {
+        if provider == RunProvider::Agy {
+            noldor::sandbox::AgyPromptTooLong::check(text.len())?;
+        }
         ensure!(
             !text.trim().is_empty() && !text.contains('\0'),
             "expected a nonempty text prompt for every turn"
