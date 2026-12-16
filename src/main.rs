@@ -12253,8 +12253,7 @@ fn verify_run_summaries_incremental(
 
     for paths @ (_, sum_path, enc_path, _) in summary_entries {
         let (_resolved_sum_path, sum_rcpt) = load_signed_summary_receipt(sum_path)?;
-        sum_rcpt
-            .verify(Some(verifier_vk))
+        let verified = verify_summary_for_reveal(&sum_rcpt, Some(verifier_vk))
             .with_context(|| format!("verify generated summary receipt {}", sum_path.display()))?;
         if let Some(ref nul) = sum_rcpt.payload.account_nullifier_sha384
             && !account_nullifiers.contains(nul)
@@ -12285,7 +12284,7 @@ fn verify_run_summaries_incremental(
             }
         }
         if let Some(answers) = turn_outputs
-            && follow_up::check_archive(&sum_rcpt, paths, answers).is_err()
+            && follow_up::check_archive(&verified, paths, answers).is_err()
         {
             policy_errs.record("follow-up answers differ from the verified session archive");
         }
@@ -13734,7 +13733,9 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
             && exit_code == 0
             && final_cli_output.is_some()
             && if effective_summary_only {
-                sum_verify.summaries_count == 1 && sum_verify.total_turns_count == requested_turns
+                // check_archive matched each answer to a complete generation.
+                // A resumed decode can span several physical audit leaves.
+                sum_verify.summaries_count == 1
             } else {
                 chain_report
                     .as_ref()
@@ -14023,6 +14024,8 @@ struct SummaryReceiptVerifySummary {
     revealed_turns_verified: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_turns_verified: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gemini_continuations: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -14548,6 +14551,7 @@ fn cmd_verify(args: VerifyArgs) -> Result<()> {
             repo_commit_sha: p.repo_commit_sha.clone(),
             revealed_turns_verified: revealed_count,
             archive_turns_verified,
+            gemini_continuations: p.gemini_continuations,
         })
     } else {
         if tee_pin.is_some() {
@@ -16511,6 +16515,7 @@ mod tests {
             tool_calls_seen: None,
             audio_request: None,
             prompt_inputs: None,
+            gemini_continuations: None,
             tools_seen: Some(false),
             commit_before_decrypt: true,
             verifier_require_commit_before_decrypt: true,
@@ -18317,6 +18322,7 @@ mod tests {
                 tool_calls_seen: None,
                 audio_request: None,
                 prompt_inputs: None,
+                gemini_continuations: None,
                 tools_seen: Some(false),
                 commit_before_decrypt: true,
                 verifier_require_commit_before_decrypt: true,
@@ -19073,6 +19079,7 @@ mod tests {
                         tool_calls_seen: None,
                         audio_request: None,
                         prompt_inputs: None,
+                        gemini_continuations: None,
                         tools_seen: Some(false),
                         commit_before_decrypt: true,
                         verifier_require_commit_before_decrypt: true,
@@ -19491,6 +19498,7 @@ mod tests {
                     tool_calls_seen: None,
                     audio_request: None,
                     prompt_inputs: None,
+                    gemini_continuations: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,
@@ -19833,6 +19841,7 @@ mod tests {
                         tool_calls_seen: None,
                         audio_request: None,
                         prompt_inputs: None,
+                        gemini_continuations: None,
                         tools_seen: Some(false),
                         commit_before_decrypt: true,
                         verifier_require_commit_before_decrypt: true,
@@ -20211,6 +20220,7 @@ mod tests {
                     tool_calls_seen: None,
                     audio_request: None,
                     prompt_inputs: None,
+                    gemini_continuations: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,
@@ -20614,6 +20624,7 @@ mod tests {
                     tool_calls_seen: None,
                     audio_request: None,
                     prompt_inputs: None,
+                    gemini_continuations: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,

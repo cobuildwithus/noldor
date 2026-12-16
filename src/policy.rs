@@ -5887,6 +5887,7 @@ struct ResponseScanState {
     openai_chat_saw_unknown_finish_reason: bool,
     saw_google_gemini_lifecycle: bool,
     saw_google_gemini_terminal: bool,
+    gemini_segment: crate::gemini::Segment,
     active_google_response_id: Option<String>,
     observed_google_candidate_mask: ChoiceIndexMask,
     finished_google_candidate_mask: ChoiceIndexMask,
@@ -9465,7 +9466,14 @@ fn inspect_response_value(
                     state.observed_google_candidate_mask.insert(cand_idx);
                 }
 
-                let mut cand_saw_stop = false;
+                // A long decode can finish a *segment* without finishing the answer.
+                // Only the paired, live session path can opt in to this transition.
+                let checkpoint = state.gemini_segment.observe(
+                    cand,
+                    is_sse_event && is_classified_google_target
+                        && cand_ptr == "/response/candidates" && cands.len() == 1 && cand_idx == 0,
+                )?;
+                let mut cand_saw_terminal = false;
                 let mut cand_saw_bad = false;
                 for key in ["finishReason", "finish_reason"] {
                     if let Some(v) = cand_obj.get(key) {
@@ -9475,8 +9483,8 @@ fn inspect_response_value(
                                 let trimmed = s.trim();
                                 if !trimmed.is_empty() {
                                     let upper = trimmed.to_ascii_uppercase();
-                                    if upper == "STOP" {
-                                        cand_saw_stop = true;
+                                    if upper == "STOP" || (checkpoint && key == "finishReason") {
+                                        cand_saw_terminal = true;
                                     } else if upper != "FINISH_REASON_UNSPECIFIED" {
                                         cand_saw_bad = true;
                                         if state.error_event.is_none() {
@@ -9497,7 +9505,7 @@ fn inspect_response_value(
                     }
                 }
                 if is_classified_google_target
-                    && cand_saw_stop
+                    && cand_saw_terminal
                     && !cand_saw_bad
                     && !cand_has_bad_role
                 {
@@ -10405,6 +10413,7 @@ struct UndispatchedSseSnapshot {
     saw_openai_text_completion_stream: bool,
     finished_chat_choice_mask: ChoiceIndexMask,
     saw_google_gemini_terminal: bool,
+    gemini_segment: crate::gemini::Segment,
     finished_google_candidate_mask: ChoiceIndexMask,
     pending_incomplete_status: Option<String>,
     pending_incomplete_response_id: Option<Rc<str>>,
@@ -10451,6 +10460,7 @@ impl UndispatchedSseSnapshot {
             saw_openai_text_completion_stream: state.saw_openai_text_completion_stream,
             finished_chat_choice_mask: state.finished_chat_choice_mask,
             saw_google_gemini_terminal: state.saw_google_gemini_terminal,
+            gemini_segment: state.gemini_segment,
             finished_google_candidate_mask: state.finished_google_candidate_mask,
             pending_incomplete_status,
             pending_incomplete_response_id,
@@ -10517,6 +10527,7 @@ impl UndispatchedSseSnapshot {
         state.saw_openai_text_completion_stream = self.saw_openai_text_completion_stream;
         state.finished_chat_choice_mask = self.finished_chat_choice_mask;
         state.saw_google_gemini_terminal = self.saw_google_gemini_terminal;
+        state.gemini_segment = self.gemini_segment;
         state.finished_google_candidate_mask = self.finished_google_candidate_mask;
         state.pending_incomplete_status = self.pending_incomplete_status;
         state.pending_incomplete_response_id = self.pending_incomplete_response_id;
@@ -11113,6 +11124,41 @@ impl<'a> LiveResponseInspection<'a> {
         Self { request, scan }
     }
 
+    /// Keep checkpoint handling out of standalone receipt, WS and general
+    /// policy validation. The caller must bind any returned token to the
+    /// next request and refuse to finalize with an outstanding checkpoint.
+    pub(crate) fn http(
+        request: Option<&'a ExtractedRequestPolicyInfo>,
+        body: &[u8],
+        framing: ResponseBodyFraming,
+        allow_segments: bool,
+    ) -> (Self, Option<[u8; 48]>) {
+        let Some(req) = request.filter(|r| {
+            allow_segments
+                && framing == ResponseBodyFraming::Sse
+                && r.allow_cloudcode_numeric_thinking_level
+                && r.expected_response_family == Some(RequestResponseFamily::GoogleGenerateContent)
+                && r.canonical_model.as_deref() == Some(crate::gemini::MODEL)
+                && r.expected_choice_count.is_none_or(|n| n == 1)
+        }) else {
+            return (Self::new(request, body, framing, false), None);
+        };
+        let state = ResponseScanState {
+            expected_choice_count: Some(1),
+            allow_cloudcode_numeric_thinking_level: true,
+            gemini_segment: crate::gemini::Segment::Thinking,
+            ..Default::default()
+        };
+        let (scan, token) = scan_response(body, framing, false, state);
+        (
+            Self {
+                request: Some(req),
+                scan,
+            },
+            token,
+        )
+    }
+
     pub(crate) fn has_model_conflict(&self) -> bool {
         match &self.scan {
             Ok(scan) => scan.model_conflict.is_some(),
@@ -11157,20 +11203,30 @@ fn inspect_response_body_with_options(
     allow_empty_warmup_output: bool,
     allow_cloudcode_numeric_thinking_level: bool,
 ) -> ResponseScanResult {
-    let mut state = ResponseScanState {
+    let state = ResponseScanState {
         expected_choice_count,
         allow_cloudcode_numeric_thinking_level,
-        ..ResponseScanState::default()
+        ..Default::default()
     };
+    scan_response(response_body, framing, allow_empty_warmup_output, state).0
+}
+
+fn scan_response(
+    response_body: &[u8],
+    framing: ResponseBodyFraming,
+    allow_empty_warmup_output: bool,
+    mut state: ResponseScanState,
+) -> (ResponseScanResult, Option<[u8; 48]>) {
     if let Err(err) = inspect_response_body_into_state(
         response_body,
         framing,
         allow_empty_warmup_output,
         &mut state,
     ) {
-        return Err((err, state.model_conflict));
+        return (Err((err, state.model_conflict)), None);
     }
-    Ok(finalize_response_scan(state))
+    let checkpoint = state.gemini_segment.token();
+    (Ok(finalize_response_scan(state)), checkpoint)
 }
 
 #[cfg(test)]

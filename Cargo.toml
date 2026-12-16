@@ -1,6 +1,6 @@
 [package]
 name = "noldor"
-version = "0.4.29"
+version = "0.4.30"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -86,6 +86,7 @@ sha2 = { version = "0.10", features = ["asm"] }
 sha3 = { version = "0.10", features = ["asm"] }
 
 [dev-dependencies]
+tokio = { version = "1.38", features = ["test-util"] }
 mpz-common = { git = "https://github.com/tlsnotary/mpz2", rev = "23e2cc08ed11ae86d71f72fb968f1273d70c9e88", features = ["test-utils"] }
 
 [profile.release]

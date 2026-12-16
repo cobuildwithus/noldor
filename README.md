@@ -237,13 +237,17 @@ On shutdown the verifier stops accepting new connections and gives existing conn
   --provider agy \
   --model gemini-4-neon-xhigh \
   --reasoning-effort xhigh \
-  --task-id task-003 \
+  --task-id task-003 --summary-only \
   --commit-before-decrypt \
   --verifier 127.0.0.1:7443 \
   --verifier-pubkey verifier.pqpub.json \
   --out-dir ./out-agy \
   --prompt "Explain post-quantum ML-KEM in two sentences."
 ```
+
+For long Gemini 4 Neon runs, pass `--summary-only --commit-before-decrypt` to `noldor run`. While a streaming request waits for verification, the local proxy sends empty SSE comments every two minutes. These carry no provider data and do not extend the verification deadline.
+
+A thought-only `CONTINUATION` checkpoint can resume on the same connection with the token from the final candidate and the same request. A checkpoint alone cannot produce a summary. A partial answer or tool call cannot be skipped. Each exchange remains a separate Merkle leaf. Subtract the signed `gemini_continuations` count (absent means zero) from `turns_count` to count generations. Keep the encrypted log and its key private. The archive includes provider continuation data.
 
 Use `--prompt-file` or `--prompt -` for long inputs. Noldor sends Antigravity prompts over 64 KiB through standard input as text. Each prompt, including a follow-up, may contain up to 190,000 UTF-8 bytes. This leaves room for the metadata Antigravity adds before sending the request. For longer inputs use Claude Code or Codex.
 
@@ -290,7 +294,7 @@ The JSON report separates `summary_receipts_count` from `summary_turns_count`. I
 
 ### 4. Zero-Retention Summary Mode, Selective Reveal & Cloud-Agnostic Docker (`v0.2.0+`)
 
-Roll out the verifier before updating clients. A v7 verifier uses the earlier summary rules with v6 relays. A v7 relay stops at the handshake with a v6 verifier. Relay and Run select deferred session signing with `--summary-only` or `--deferred-summary-signing`. Relay checks each acknowledgement against local turn facts before releasing a commit-before-decrypt response. At close it verifies one Dual-PQ summary signature. Pass `--signed-per-turn` to require a signed receipt for every turn.
+Roll out the verifier before updating clients. A v8 verifier preserves the earlier summary rules for v6 and v7 relays. A v8 relay requires a v8 verifier. Relay and Run select deferred session signing with `--summary-only` or `--deferred-summary-signing`. Relay checks each acknowledgement against local turn facts before releasing a commit-before-decrypt response. At close it verifies one Dual-PQ summary signature. Pass `--signed-per-turn` to require a signed receipt for every turn.
 
 To compare the response windows over simulated latency, run `noldor self-bench --turns 3 --summary-only --simulated-rtt-ms 40 --window-records 1` and repeat with `--window-records 64`. The report includes directional wire bytes, signature count, elapsed time and peak RSS.
 
@@ -503,9 +507,9 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.26` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.30` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
-| **Daemon Wire Protocol** | `7` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Upgrade verifiers first. They accept v6 relays with the earlier summary rules. New relays require v7 before starting a model request. |
+| **Daemon Wire Protocol** | `8` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Upgrade verifiers first. They accept v6 and v7 relays with their earlier summary rules. New relays require v8 before starting a model request. |
 
 Releases are tagged as `vX.Y.Z` on `main` and published under [GitHub Releases](https://github.com/cobuildwithus/noldor/releases).
 
