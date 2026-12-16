@@ -203,6 +203,8 @@ RUSTFLAGS="--cfg aes_armv8 --cfg polyval_armv8 --cfg noldor_arm_hashes" \
 
 This creates `verifier.pqkey.json` (`0o600`) and exports the public verifying key `verifier.pqpub.json` for relays and offline verifiers to pin.
 
+On shutdown the verifier stops accepting new connections and gives existing connections 30 seconds to finish. Set `--drain-timeout-secs` to a value from 1 to 3600 for longer sessions. For example, a service running parallel audio reviews can allow 900 seconds and set systemd's `TimeoutStopSec=960` so the verifier can finish its own shutdown first. This setting does not extend idle or session deadlines.
+
 ### 2. Run a CLI Inside an Isolated Clean Sandbox (`claude`, `codex`, or `agy`)
 
 ```bash

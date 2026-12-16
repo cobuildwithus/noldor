@@ -428,6 +428,9 @@ struct FetchArgs {
 
 #[derive(clap::Args)]
 struct VerifierArgs {
+    /// Seconds to let active verifier connections finish after shutdown begins.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    drain_timeout_secs: u64,
     /// Enable receipts for credential-free public HTTPS fetches.
     #[arg(long)]
     artifacts: bool,
@@ -1759,6 +1762,7 @@ impl Drop for PerIpConnGuard {
 
 async fn cmd_verifier(args: VerifierArgs) -> Result<()> {
     let VerifierArgs {
+        drain_timeout_secs,
         artifacts,
         artifact_worker,
         review_worker,
@@ -2090,8 +2094,11 @@ async fn cmd_verifier(args: VerifierArgs) -> Result<()> {
     }
 
     drop(listener);
-    eprintln!("[verifier] draining {} active connection(s) for up to 30s", connections.len());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    eprintln!(
+        "[verifier] draining {} active connection(s) for up to {drain_timeout_secs}s",
+        connections.len()
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(drain_timeout_secs);
     drain_verifier_connections(&mut connections, deadline, &mut task_errors).await;
     let _ = sidecar_stop.send(true);
     if let Some(task) = sidecar_task {
@@ -15028,6 +15035,29 @@ mod tests {
             "10.8.0.9".parse::<IpAddr>()?
         );
         assert!(stream.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn verifier_drain_timeout_is_bounded_and_preserves_the_default() -> Result<()> {
+        for (extra, seconds) in [
+            (None, 30),
+            (Some("1"), 1),
+            (Some("900"), 900),
+            (Some("3600"), 3600),
+        ] {
+            let mut args = vec!["noldor", "verifier"];
+            if let Some(value) = extra {
+                args.extend(["--drain-timeout-secs", value]);
+            }
+            let Cmd::Verifier(opts) = Cli::try_parse_from(args)?.cmd else {
+                unreachable!()
+            };
+            assert_eq!(opts.drain_timeout_secs, seconds);
+        }
+        for bad in ["0", "3601", "18446744073709551615"] {
+            assert!(Cli::try_parse_from(["noldor", "verifier", "--drain-timeout-secs", bad]).is_err());
+        }
         Ok(())
     }
 
