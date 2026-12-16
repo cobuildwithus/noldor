@@ -383,6 +383,8 @@ The optional summary field `prompt_inputs` contains a normalized context SHA-384
 
 Starting with 0.4.21, status `6` means the verifier withheld a response. The refusal keeps its cause private. Do not infer a rate limit, replay the turn or publish a partial review. Check whether the service accepted the submission before releasing the reservation.
 
+Relay connections to the verifier and upstream request TCP keepalives after 90 idle seconds. These probes carry no audio or model requests. They leave application timeouts and proof contents unchanged.
+
 For parallel audio reviews, space out client startup and follow-up turns across the account. A recording provider cooldown should pause new downloads while sessions with attached audio finish. An account usage limit should stop new model requests, including follow-ups.
 
 #### Asking a follow-up in the same session

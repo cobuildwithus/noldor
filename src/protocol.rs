@@ -27667,6 +27667,18 @@ fn ensure_link_grant(request: LinkOptions, grant: LinkOptions) -> Result<()> {
     Ok(())
 }
 
+// During a paced batch a relay can wait several minutes between turns.
+// Kernel probes preserve idle TCP flows without sending application data
+// or extending the verifier's command and session deadlines.
+const RELAY_TCP_KEEPALIVE: Duration = Duration::from_secs(90);
+
+fn enable_relay_keepalive(stream: &TcpStream) {
+    let params = socket2::TcpKeepalive::new().with_time(RELAY_TCP_KEEPALIVE);
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&params) {
+        tracing::warn!(kind = ?e.kind(), "could not enable TCP keepalive for relay");
+    }
+}
+
 async fn establish_daemon_link(
     requested: LinkOptions,
     verifier_addr: SocketAddr,
@@ -27679,6 +27691,7 @@ async fn establish_daemon_link(
         .map_err(|_| anyhow!("connect to verifier at {verifier_addr} timed out"))?
         .with_context(|| format!("connect to verifier at {verifier_addr}"))?;
     sock.set_nodelay(true)?;
+    enable_relay_keepalive(&sock);
 
     let hs_before = wire_counter.snapshot();
     let counting = buffered_link(sock, wire_counter.clone());
@@ -28467,14 +28480,22 @@ impl RelayDaemon {
         guard.daemon_broken = true;
         guard.link_generation = guard.link_generation.saturating_add(1);
         if !was_broken {
-            let _ = send_ctrl_with_timeout(
+            // Shutdown is best effort. Report its transport outcome separately
+            // from any signed audit already completed above.
+            let sent = send_ctrl_with_timeout(
                 &mut guard.ctrl,
                 &ClientMsg::Shutdown,
                 Duration::from_secs(2),
             )
             .await;
-            let _ = recv_ctrl_with_timeout::<_, ServerMsg>(&mut guard.ctrl, Duration::from_secs(2))
-                .await;
+            let reply =
+                recv_ctrl_with_timeout::<_, ServerMsg>(&mut guard.ctrl, Duration::from_secs(2))
+                    .await;
+            if sent.is_ok() && matches!(reply, Ok(ServerMsg::Ack)) {
+                tracing::debug!("verifier acknowledged relay shutdown");
+            } else {
+                tracing::debug!("verifier shutdown acknowledgment missing");
+            }
         }
         let _ = timeout(RELAY_CLEANUP_TIMEOUT, guard.ctrl.close()).await;
         if let Some(driver) = guard.mux_driver.take() {
@@ -29848,6 +29869,7 @@ impl RelayDaemonInner {
             }
             return Err(e.into());
         }
+        enable_relay_keepalive(&upstream);
 
         let mut client_random = [0u8; 32];
         let mut session_id = [0u8; 32];
@@ -36961,6 +36983,18 @@ mod tests {
         extract_response_model_and_effort_for_request_with_family,
     };
     use crate::summary::compute_merkle_root_sha384;
+
+    #[tokio::test]
+    async fn relay_keepalive_starts_before_a_long_batch_wait() -> io::Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let stream = TcpStream::connect(listener.local_addr()?).await?;
+        enable_relay_keepalive(&stream);
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive()?);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(socket.tcp_keepalive_time()?, RELAY_TCP_KEEPALIVE);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn upstream_family_fallback_handles_failure_and_stalls() -> io::Result<()> {
