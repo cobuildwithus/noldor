@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.28] - 2026-12-16
+
+- Report a failed local HTTP or WebSocket response write or flush as `response_delivery_failed`. Managed runs stop before another retry can mask the interruption. Standalone relays continue serving other clients and report the failure at shutdown. Upstream receipts, the verifier service and the wire format are unchanged.
+
 ## [0.4.27] - 2026-12-16
 
 - Evaluate dense numerical scripts within the existing 1,500-byte, 48-statement and 32-result limits. Counting Python syntax tree nodes could reject valid programs because operators and variable references introduce extra nodes. The worker and offline interpreter still accept only the restricted scalar language. Previously accepted programs produce identical bytes.

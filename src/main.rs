@@ -6493,6 +6493,7 @@ struct RelayServerContext {
     recorded_audits: Option<Arc<StdMutex<BoundedAuditTracker>>>,
     local_ws_audit_failures: Option<Arc<StdMutex<BoundedAuditTracker>>>,
     rejections: Option<Arc<RunRejections>>,
+    delivery_failed: Arc<AtomicBool>,
     saw_retryable: Arc<AtomicBool>,
     secret_leak_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
     pii_errors: Option<Arc<StdMutex<BoundedErrorLog>>>,
@@ -6732,6 +6733,29 @@ async fn drain_pending_summary_finalizations(ctx: &RelayServerContext) {
 }
 
 impl RelayServerContext {
+    // A valid receipt proves the upstream exchange, even if the local client
+    // disconnected. Keep that evidence but never report the run as successful.
+    fn note_delivery(&self, turn: u64, error: Option<&std::io::Error>) {
+        if let Some(error) = error {
+            warn!(
+                "[relay] turn={turn} local response write or flush failed ({:?})",
+                error.kind()
+            );
+            self.delivery_failed.store(true, Ordering::Release);
+            if let Some(run) = &self.rejections {
+                run.stop_with("response_delivery_failed");
+            }
+        }
+    }
+
+    fn check_delivery(&self) -> Result<()> {
+        if self.delivery_failed.load(Ordering::Acquire) {
+            let (code, hint) = diagnostic_for("response_delivery_failed");
+            bail!("{code}. {hint}");
+        }
+        Ok(())
+    }
+
     fn ensure_run_active(&self) -> Result<()> {
         if let Some(run) = &self.rejections
             && run.stop.borrow().is_some()
@@ -8807,12 +8831,7 @@ async fn handle_local_ws_socket(
                             }
 
                             let n = res.payload().turn_index;
-                            if let Some(error) = &res.local_delivery_error {
-                                warn!(
-                                    "[relay] turn={n} local response write or flush failed ({:?})",
-                                    error.kind()
-                                );
-                            }
+                            ctx.note_delivery(n, res.local_delivery_error.as_deref());
                             let (receipt_path, meta_path) =
                                 build_turn_output_paths(&ctx.out_dir, &ctx.prefix, n);
 
@@ -9882,12 +9901,7 @@ async fn handle_local_relay_socket(
 
                 // Use the Verifier/Daemon-locked monotonic `turn_index` for race-free filenames!
                 let n = res.payload().turn_index;
-                if let Some(error) = &res.local_delivery_error {
-                    warn!(
-                        "[relay] turn={n} local response write or flush failed ({:?})",
-                        error.kind()
-                    );
-                }
+                ctx.note_delivery(n, res.local_delivery_error.as_deref());
                 let (receipt_path, meta_path) =
                     build_turn_output_paths(&ctx.out_dir, &ctx.prefix, n);
 
@@ -10613,6 +10627,7 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
         recorded_audits: Some(recorded_audits.clone()),
         local_ws_audit_failures: Some(local_ws_audit_failures.clone()),
         rejections: None,
+        delivery_failed: Arc::default(),
         saw_retryable: Arc::default(),
         secret_leak_errors: Some(recorded_secret_leak_errors.clone()),
         pii_errors: Some(recorded_pii_errors.clone()),
@@ -10848,6 +10863,7 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
                 if withheld {
                     bail!(noldor::protocol::WithheldResponse);
                 }
+                ctx.check_delivery()?;
                 if ctx.summary_only && let Some(audio) = &ctx.audio_relay {
                     audio.check_completion()?;
                 }
@@ -12355,6 +12371,12 @@ fn login_failure(
 }
 
 fn diagnostic_for(text: &str) -> (&'static str, &'static str) {
+    if text == "response_delivery_failed" {
+        return (
+            "response_delivery_failed",
+            "The local client did not receive the complete response. Discard this run and check the client before starting another task.",
+        );
+    }
     if text == "agy_login_timeout" {
         return (
             "agy_login_timeout",
@@ -12411,7 +12433,7 @@ fn ensure_runner_active(shutdown: &AtomicBool) -> Result<()> {
 enum StopReason {
     Signal,
     Timeout,
-    VerifierRejected,
+    Rejected,
 }
 
 impl StopReason {
@@ -12419,7 +12441,7 @@ impl StopReason {
         match self {
             Self::Signal => "shutdown signal received",
             Self::Timeout => "provider CLI wall-clock timeout expired",
-            Self::VerifierRejected => "verifier rejected the run",
+            Self::Rejected => "run stopped after a terminal error",
         }
     }
 }
@@ -12945,6 +12967,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         recorded_audits: Some(recorded_audits.clone()),
         local_ws_audit_failures: Some(local_ws_audit_failures.clone()),
         rejections: Some(rejections.clone()),
+        delivery_failed: Arc::default(),
         saw_retryable: saw_retryable.clone(),
         secret_leak_errors: Some(recorded_secret_leak_errors.clone()),
         pii_errors: Some(recorded_pii_errors.clone()),
@@ -13060,6 +13083,10 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         None
     };
 
+    let agy_delivery_failed = agy_proxy
+        .as_ref()
+        .map(AgyLoopbackProxy::delivery_failure)
+        .unwrap_or_default();
     let local_endpoint_display = agy_proxy
         .as_ref()
         .map(|p| format!("{} -> http://{relay_addr}", p.proxy_url()))
@@ -13160,7 +13187,11 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     let stop = async {
         let reason = tokio::select! {
             biased;
-            Ok(()) = rejection_rx.changed() => StopReason::VerifierRejected,
+            Ok(()) = rejection_rx.changed() => StopReason::Rejected,
+            () = agy_delivery_failed.cancelled() => {
+                rejections.stop_with("response_delivery_failed");
+                StopReason::Rejected
+            }
             reason = child_stop_requested(timeout_secs, wait_for_shutdown_signal()) => reason,
         };
         timed_out = reason == StopReason::Timeout;
@@ -13385,6 +13416,10 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
             );
             any_incomplete_response_audit.store(true, Ordering::SeqCst);
         }
+    }
+    // The client can exit before the supervisor sees a failed final write.
+    if agy_delivery_failed.is_cancelled() {
+        rejections.stop_with("response_delivery_failed");
     }
     match agy_proxy_pii_errors.lock() {
         Ok(agy_errs) => {
@@ -13717,7 +13752,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     let failed = !all_receipts_verified || exit_code != 0;
     let diagnostic = failed.then(|| {
         let (code, reason) = if let Some(code) = rejection {
-            (code, "verifier could not accept the run")
+            (code, "provider run could not be completed")
         } else if timed_out {
             (
                 "child_timeout",
@@ -14992,6 +15027,10 @@ mod tests {
         );
         assert_eq!(diagnostic_for("SYBIL_DUPLICATE: shared_google_project.").0, "shared_google_project");
         assert_eq!(diagnostic_for("audit_failed").0, "audit_failed");
+        assert_eq!(
+            diagnostic_for("response_delivery_failed").0,
+            "response_delivery_failed"
+        );
         assert_eq!(RETRYABLE_HTTP_RESPONSE, b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         Ok(())
     }
@@ -21519,6 +21558,7 @@ mod tests {
                 recorded_audits: None,
                 local_ws_audit_failures: None,
                 rejections: None,
+                delivery_failed: Arc::default(),
                 saw_retryable: Arc::default(),
                 secret_leak_errors: Some(secret_leak_errors.clone()),
                 pii_errors: None,
@@ -21572,6 +21612,39 @@ mod tests {
                 .expect_err("a queued retry must stop");
             ctx.ensure_run_active()
                 .expect("standalone relay remains independent");
+
+            // A successful audit cannot hide a dropped response on either transport.
+            let delivery = Arc::new(RunRejections::default());
+            let client = RelayServerContext {
+                rejections: Some(delivery.clone()),
+                delivery_failed: Arc::default(),
+                ..ctx.clone()
+            };
+            client.note_delivery(4, None);
+            client.ensure_run_active().expect("delivery succeeded");
+            let broken_pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+            client.note_delivery(5, Some(&broken_pipe));
+            client.note_delivery(6, None);
+            delivery.check_audits(&[make_test_audit(5, false, Some("later failure"))]);
+            assert_eq!(*delivery.stop.borrow(), Some("response_delivery_failed"));
+            client.ensure_run_active().expect_err("retry must stop");
+
+            let relay = RelayServerContext {
+                delivery_failed: Arc::default(),
+                ..ctx.clone()
+            };
+            relay.note_delivery(7, Some(&broken_pipe));
+            relay
+                .ensure_run_active()
+                .expect("independent clients may continue");
+            assert!(
+                relay
+                    .check_delivery()
+                    .unwrap_err()
+                    .to_string()
+                    .starts_with("response_delivery_failed.")
+            );
+            ctx.check_delivery().expect("separate relay is healthy");
 
             // Sibling receives response head -> pre-forward callback records `Set-Cookie`.
             let resp_head = format!(
@@ -22333,6 +22406,7 @@ mod tests {
                 recorded_audits: None,
                 local_ws_audit_failures: None,
                 rejections: None,
+                delivery_failed: Arc::default(),
                 saw_retryable: Arc::default(),
                 secret_leak_errors: Some(secret_leak_errors.clone()),
                 pii_errors: Some(pii_errors.clone()),

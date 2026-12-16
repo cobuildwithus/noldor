@@ -72,6 +72,7 @@ use tokio_rustls::{
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, pem::PemObject as _},
     },
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -213,6 +214,7 @@ pub struct AgyLoopbackProxy {
     accept_task: Option<JoinHandle<()>>,
     active_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     any_handler_failed: Arc<AtomicBool>,
+    delivery_failed: CancellationToken,
 }
 
 impl AgyLoopbackProxy {
@@ -370,6 +372,7 @@ impl AgyLoopbackProxy {
                 reject_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTS)),
                 active_tasks: Arc::new(Mutex::new(Vec::new())),
                 any_handler_failed: Arc::new(AtomicBool::new(false)),
+                delivery_failed: CancellationToken::new(),
                 #[cfg(test)]
                 test_direct_upstream_addr: None,
                 #[cfg(test)]
@@ -398,6 +401,7 @@ impl AgyLoopbackProxy {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let active_tasks = Arc::clone(&state.active_tasks);
         let any_handler_failed = Arc::clone(&state.any_handler_failed);
+        let delivery_failed = state.delivery_failed.clone();
         let target_host = state.target_host.clone();
         let state = Arc::new(state);
         let accept_task = tokio::spawn(run_accept_loop(listener, state, shutdown_rx));
@@ -411,6 +415,7 @@ impl AgyLoopbackProxy {
             accept_task: Some(accept_task),
             active_tasks,
             any_handler_failed,
+            delivery_failed,
         })
     }
 
@@ -591,6 +596,12 @@ impl AgyLoopbackProxy {
             ROUTE1_CLIENT_WRITE_TIMEOUT,
         )
         .await
+    }
+
+    /// Cancelled if forwarding an attested response to the local client fails.
+    /// The relay may have completed its own write into this proxy successfully.
+    pub fn delivery_failure(&self) -> CancellationToken {
+        self.delivery_failed.child_token()
     }
 
     /// Returns the local `127.0.0.1:<port>` address the proxy is listening on.
@@ -1776,6 +1787,7 @@ struct ProxyState {
     reject_limit: Arc<Semaphore>,
     active_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     any_handler_failed: Arc<AtomicBool>,
+    delivery_failed: CancellationToken,
     #[cfg(test)]
     test_direct_upstream_addr: Option<SocketAddr>,
     #[cfg(test)]
@@ -3209,6 +3221,7 @@ where
                             break;
                         }
                         Err(fwd_err) => {
+                            fwd_err.record_delivery_failure(&state.delivery_failed);
                             debug!(%peer_addr, error = %fwd_err.err, "attested relay WebSocket upgrade failed");
                             if !fwd_err.blocks_gateway_error {
                                 let err_resp = if fwd_err.credential_record_failed {
@@ -3255,6 +3268,7 @@ where
                         break;
                     }
                     Err(fwd_err) => {
+                        fwd_err.record_delivery_failure(&state.delivery_failed);
                         debug!(%peer_addr, error = %fwd_err.err, "attested relay forwarding failed");
                         if !fwd_err.blocks_gateway_error {
                             let err_resp = if fwd_err.credential_record_failed {
@@ -3922,6 +3936,12 @@ struct StreamForwardError {
 }
 
 impl StreamForwardError {
+    fn record_delivery_failure(&self, signal: &CancellationToken) {
+        if self.err.is::<ClientResponseWrite>() {
+            signal.cancel();
+        }
+    }
+
     fn unwritten(err: anyhow::Error) -> Self {
         Self {
             err,
@@ -4496,6 +4516,15 @@ fn filter_http_chunked_trailers(
     Zeroizing::new(out)
 }
 
+#[derive(Debug)]
+struct ClientResponseWrite(&'static str);
+
+impl std::fmt::Display for ClientResponseWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 async fn write_downstream_response_bytes<C>(
     client: &mut C,
     bytes: &[u8],
@@ -4522,9 +4551,11 @@ where
         }) => {
             match res {
                 Ok(r) => r,
-                Err(_) => {
+                Err(err) => {
                     return Err((
-                        anyhow::anyhow!("timed out writing HTTP response chunk to local client"),
+                        anyhow::Error::new(err).context(ClientResponseWrite(
+                            "timed out writing HTTP response chunk to local client",
+                        )),
                         *wrote_any,
                     ));
                 }
@@ -4533,7 +4564,9 @@ where
     };
     if let Err(err) = write_res {
         return Err((
-            anyhow::Error::new(err).context("write HTTP response chunk to local client"),
+            anyhow::Error::new(err).context(ClientResponseWrite(
+                "write HTTP response chunk to local client",
+            )),
             *wrote_any,
         ));
     }
@@ -8078,6 +8111,9 @@ mod tests {
         .await;
         match res {
             Err(fwd_err) => {
+                let failed = CancellationToken::new();
+                fwd_err.record_delivery_failure(&failed);
+                assert!(failed.is_cancelled());
                 assert!(
                     format!("{:#}", fwd_err.err).contains("timed out writing HTTP response chunk"),
                     "unexpected write timeout error: {:#}",
@@ -8748,6 +8784,9 @@ mod tests {
 
             match res {
                 Err(fwd_err) => {
+                    let failed = CancellationToken::new();
+                    fwd_err.record_delivery_failure(&failed);
+                    assert!(!failed.is_cancelled());
                     assert!(!fwd_err.wrote_any, "invalid split head must set wrote_any=false");
                     assert!(
                         !fwd_err.blocks_gateway_error,
@@ -8852,7 +8891,7 @@ mod tests {
             }
         }
 
-        for (allow_bytes, fail_on_flush) in [(8usize, false), (1024usize, true)] {
+        for (allow_bytes, fail_on_flush) in [(8usize, false), (41, false), (1024, true)] {
             let (mut up_w, mut up_r) = tokio::io::duplex(4096);
             up_w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
                 .await?;
@@ -8875,6 +8914,9 @@ mod tests {
             .await;
             match res {
                 Err(fwd_err) => {
+                    let failed = CancellationToken::new();
+                    fwd_err.record_delivery_failure(&failed);
+                    assert!(failed.is_cancelled());
                     assert!(
                         fwd_err.wrote_any && fwd_err.blocks_gateway_error,
                         "A5-M5: partial write/flush failure MUST report wrote_any & blocks_gateway_error (written={} B)",
@@ -10695,6 +10737,7 @@ mod tests {
                 reject_limit: Arc::new(Semaphore::new(4)),
                 active_tasks: Arc::new(Mutex::new(Vec::new())),
                 any_handler_failed: Arc::new(AtomicBool::new(false)),
+                delivery_failed: CancellationToken::new(),
                 test_direct_upstream_addr: None,
                 test_oauth_upstream_addr: None,
                 test_passthrough_addr: None,
@@ -10714,10 +10757,14 @@ mod tests {
             )
             .await;
             match res {
-                Err(fwd_err) => assert!(
-                    fwd_err.blocks_gateway_error,
-                    "R9-Proxy-L1: partial 1xx write failure MUST block appending 502"
-                ),
+                Err(fwd_err) => {
+                    fwd_err.record_delivery_failure(&state.delivery_failed);
+                    assert!(state.delivery_failed.is_cancelled());
+                    assert!(
+                        fwd_err.blocks_gateway_error,
+                        "R9-Proxy-L1: partial 1xx write failure MUST block appending 502"
+                    );
+                }
                 other => bail!("expected partial write error, got {other:?}"),
             }
         }
@@ -12304,6 +12351,7 @@ mod tests {
                 reject_limit: Arc::new(Semaphore::new(4)),
                 active_tasks: Arc::new(Mutex::new(Vec::new())),
                 any_handler_failed: Arc::new(AtomicBool::new(false)),
+                delivery_failed: CancellationToken::new(),
                 test_direct_upstream_addr: None,
                 test_oauth_upstream_addr: None,
                 test_passthrough_addr: None,
