@@ -4229,14 +4229,26 @@ fn extract_anthropic_thinking_blocks_from_response(
 
 /// [R8-Pr-H4] Normalizes an OpenAI Responses `reasoning` item before canonical SHA-384 hashing
 /// (stripping transient `"cache_control"` and benign `"status": "completed"` / `null` metadata
-/// while preserving all semantic reasoning fields such as `"type"`, `"id"`, `"summary"`,
-/// `"content"`, and `"encrypted_content"` verbatim).
+/// while preserving the ID, encrypted content, nonempty text, summary and unknown fields).
 fn normalize_openai_reasoning_item(item: &Value) -> Value {
     let Some(map) = item.as_object() else {
         return item.clone();
     };
+    // Codex echoes the turn ID in the passthrough field, omitting a second
+    // identical copy and an empty content list. Keep the passthrough in the
+    // digest. No metadata with extra fields or differing IDs is redundant.
+    let mirrored_turn = item["metadata"].as_object().is_some_and(|m| {
+        m.len() == 1
+            && m.get("turn_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            && item["metadata"] == item["internal_chat_message_metadata_passthrough"]
+    });
     let mut out = serde_json::Map::with_capacity(map.len());
     for (k, val) in map {
+        if mirrored_turn
+            && (k == "metadata" || (k == "content" && val.as_array().is_some_and(Vec::is_empty)))
+        {
+            continue;
+        }
         if k == "cache_control" && valid_cache_control(val) {
             continue;
         }
@@ -10393,7 +10405,7 @@ fn passive_codex_moderation(section: &Value) -> bool {
             .is_some_and(|flags| !flags.is_empty() && flags.values().all(Value::is_boolean))
 }
 
-// Codex WebSocket turns can carry an empty envelope or paired prompt and
+// Codex Responses streams can carry an empty envelope or paired prompt and
 // answer checks. Neither is output. All four sections must be present
 // and only a matching response can carry this metadata.
 fn codex_moderation_metadata(event: &Value, response_id: &str, allow_pair: bool) -> bool {
@@ -10473,6 +10485,25 @@ fn codex_ws_progress(event: &Value) -> bool {
     }
 }
 
+// Identify passive control traffic from the signed endpoint. The task name
+// is chosen by the caller and must not change how the same stream is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolTransport {
+    Other,
+    CodexWs,
+    CodexHttp,
+}
+
+impl ToolTransport {
+    pub(crate) fn for_request(host: &str, line: &str) -> Self {
+        match (host, line) {
+            ("chatgpt.com", crate::policy::CODEX_WS) => Self::CodexWs,
+            ("chatgpt.com", crate::policy::CODEX_POST) => Self::CodexHttp,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn observed_tool_activity(
     request: Option<&Value>,
@@ -10480,32 +10511,27 @@ pub(crate) fn observed_tool_activity(
     framing: ResponseBodyFraming,
     clean: bool,
 ) -> Option<bool> {
-    observed_tool_activity_for_task(None, request, body, framing, clean)
+    observed_tool_activity_for_stream(ToolTransport::Other, request, body, framing, clean)
 }
 
-pub(crate) fn observed_tool_activity_for_task(
-    task: Option<&str>,
+pub(crate) fn observed_tool_activity_for_stream(
+    stream: ToolTransport,
     request: Option<&Value>,
     body: &[u8],
     framing: ResponseBodyFraming,
     clean: bool,
 ) -> Option<bool> {
     let is_sse_body = is_sse_framing_for_body(body, framing);
-    // A single paper reading uses the same Codex transport as an audio follow-up.
-    // Keep the exception scoped to supported tasks and exact metadata shapes.
-    let paper = task.and_then(|t| t.strip_prefix("paper-reading-v2:")).is_some_and(|id| {
-        // A continuation appends the SHA-256 link to its signed tool result.
-        let hex = |s: &str, len| {
-            s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        };
-        match id.split_once(':') {
-            Some((paper, link)) => hex(paper, 32) && hex(link, 64),
-            None => hex(id, 32),
-        }
-    });
-    let codex_ws = !is_sse_body
-        && (paper || crate::audio_request::is_follow_up(task))
+    let codex_ws = stream == ToolTransport::CodexWs
+        && !is_sse_body
         && request.is_some_and(|r| r["type"] == "response.create");
+    let codex_sse = stream == ToolTransport::CodexHttp
+        && is_sse_body
+        && request.is_some_and(|r| {
+            r.get("type").is_none()
+                && r["input"].is_array()
+                && r["stream"] == true
+        });
     let warmup = codex_ws && request.is_some_and(is_codex_ws_warmup_request);
     let search_model = request.is_some_and(crate::policy::request_uses_chat_search_model);
     let is_single_gemini_request = request.is_some_and(crate::policy::single_gemini_transcript);
@@ -10583,12 +10609,17 @@ pub(crate) fn observed_tool_activity_for_task(
         }
     }
     let mut saw_chat_choices = false;
-    let track_response = codex_ws || is_sse_body
+    let codex = codex_ws || codex_sse;
+    // Legacy audio requests omit stream. Keep their prompt-only exception
+    // confined to the same endpoint and narrowly shaped inputs.
+    let track_response = codex || (stream == ToolTransport::CodexHttp
+        && is_sse_body
         && request.is_some_and(|req| {
-            crate::audio_request::isolated_input(req).is_some()
-                || (crate::audio_request::is_handoff(task)
-                    && crate::audio_request::is_handoff_input(req))
-        });
+            req.get("stream").is_none()
+                && req.get("type").is_none()
+                && (crate::audio_request::isolated_input(req).is_some()
+                    || crate::audio_request::is_handoff_input(req))
+        }));
     let mut response_id = None;
     let mut saw_gemini_nested_response = false;
     let mut skipped_gemini_metadata_trailer = false;
@@ -10621,7 +10652,7 @@ pub(crate) fn observed_tool_activity_for_task(
                 }
                 Some("response.metadata")
                     if response_id.as_deref().is_some_and(|id| {
-                        codex_moderation_metadata(event, id, codex_ws && !warmup)
+                        codex_moderation_metadata(event, id, codex && !warmup)
                     }) =>
                 {
                     return;
@@ -10683,7 +10714,7 @@ pub(crate) fn observed_tool_activity_for_task(
         } else {
             None
         };
-        if codex_ws && activity.is_none() && unknown.is_none() {
+        if codex && activity.is_none() && unknown.is_none() {
             unknown = Some(match meta.resolved_event_type.as_deref() {
                 Some("response.metadata") => "prompt-metadata",
                 Some("codex.rate_limits") => "rate-limits",
@@ -10698,7 +10729,7 @@ pub(crate) fn observed_tool_activity_for_task(
         return merge_activity(seen, clean.then_some(true));
     }
     let verdict = merge_activity(seen, (clean && events > 0).then_some(false));
-    if codex_ws && verdict.is_none() {
+    if codex && verdict.is_none() {
         let reason = unknown.unwrap_or(if clean { "empty" } else { "incomplete" });
         tracing::warn!(reason, warmup, "Indeterminate Codex tool activity");
     }
@@ -16875,14 +16906,14 @@ impl SessionSummaryAccumulator {
     /// continuity and receipt checks, but cannot change this aggregate.
     fn observe_tools(
         &mut self,
-        task: Option<&str>,
+        stream: ToolTransport,
         request: Option<&Value>,
         response: &[u8],
         framing: ResponseBodyFraming,
         clean: bool,
     ) {
         if self.tool_calls_seen != Some(true) {
-            let activity = observed_tool_activity_for_task(task, request, response, framing, clean);
+            let activity = observed_tool_activity_for_stream(stream, request, response, framing, clean);
             self.tool_calls_seen = merge_activity(self.tool_calls_seen, activity);
             self.any_tools_seen |= activity == Some(true);
         }
@@ -17774,11 +17805,19 @@ pub const RUN_REMEDIATIONS: &[(&str, &str)] = &[
     ),
     (
         "cbd_response_policy_rejected",
-        "retry with the configured model and reasoning policy",
+        "the verifier withheld the response. Discard this run and check the assignment before retrying.",
     ),
     (
         "upstream_retryable",
         "retry the same request after a short delay",
+    ),
+    (
+        "shared_google_project",
+        "the shared Google project aicode-consumers cannot identify individual accounts. Use a dedicated project or another provider.",
+    ),
+    (
+        "audit_failed",
+        "discard this run, including any signed answers from other connections. Check the assignment before starting another run.",
     ),
     ("child_timeout", "increase --timeout or shorten the run"),
     ("run_failed", "inspect the run diagnostics before retrying"),
@@ -20370,7 +20409,7 @@ async fn run_verifier_connection_with_timeouts(
                             &mut ctrl,
                             &ServerMsg::Error {
                                 conn_id: Some(conn_id),
-                                message: "PRE_SEND_REJECTED SYBIL_DUPLICATE: shared Google consumer project \"aicode-consumers\" cannot enforce unique per-user task nullifiers".to_string(),
+                                message: pre_send_rejection("SYBIL_DUPLICATE", "shared_google_project"),
                             },
                         )
                         .await?;
@@ -21718,7 +21757,7 @@ async fn run_verifier_connection_with_timeouts(
                                 &mut ctrl,
                                 &ServerMsg::Error {
                                     conn_id: Some(conn_id),
-                                    message: "SYBIL_DUPLICATE: shared Google consumer project \"aicode-consumers\" cannot enforce unique per-user task nullifiers".to_string(),
+                                    message: rejection_message("SYBIL_DUPLICATE", "shared_google_project"),
                                 },
                             )
                             .await?;
@@ -22255,7 +22294,7 @@ async fn run_verifier_connection_with_timeouts(
                         session.summary.any_tools_seen |= entry.tool_calls_seen == Some(true);
                     }
                     session.summary.observe_tools(
-                        facts.task_id.as_deref(),
+                        ToolTransport::for_request(&facts.host, &facts.request_line),
                         parsed_req_val.as_ref().ok(),
                         &parsed_resp_body,
                         http_resp_framing,
@@ -25352,7 +25391,7 @@ async fn run_verifier_connection_with_timeouts(
                 // `--enforce-unique-task-nullifier`!
                 if is_eligible_ws_generation {
                     session.summary.observe_tools(
-                        facts.task_id.as_deref(),
+                        ToolTransport::for_request(&facts.host, &facts.request_line),
                         Some(ws_request),
                         resp_body,
                         ResponseBodyFraming::Auto,
@@ -28951,8 +28990,8 @@ impl RelayDaemonInner {
         }
         let model_ok =
             summary_models_agree(p.request_model.as_deref(), p.response_model.as_deref());
-        let turn_activity = observed_tool_activity_for_task(
-            p.task_id.as_deref(),
+        let turn_activity = observed_tool_activity_for_stream(
+            ToolTransport::for_request(&p.host, &p.request_line),
             request,
             raw_response,
             framing,
@@ -39118,10 +39157,9 @@ data: {}
         use serde_json::json;
         let turns = crate::audio_request::tests::continuation_turns();
         let input = &turns[3];
-        let task = Some("audio-v4:fixture");
         let inspect = |req: &Value, stream: &str, clean| {
-            observed_tool_activity_for_task(
-                task, Some(req), stream.as_bytes(), ResponseBodyFraming::Auto, clean,
+            observed_tool_activity_for_stream(
+                ToolTransport::CodexWs, Some(req), stream.as_bytes(), ResponseBodyFraming::Auto, clean,
             )
         };
         let created = json!({"type":"response.created","response":{"id":"resp_4","model":"sample"}});
@@ -39160,10 +39198,9 @@ data: {}
     #[test]
     fn audio_ws_activity_recognizes_only_empty_warmups() {
         use serde_json::json;
-        let task = Some("audio-v4:fixture");
         let inspect = |req: &Value, event: &Value| {
-            observed_tool_activity_for_task(
-                task, Some(req), event.to_string().as_bytes(), ResponseBodyFraming::Auto, true,
+            observed_tool_activity_for_stream(
+                ToolTransport::CodexWs, Some(req), event.to_string().as_bytes(), ResponseBodyFraming::Auto, true,
             )
         };
         let empty = json!({"type":"response.completed","response":{
@@ -39207,9 +39244,42 @@ data: {}
     }
 
     #[test]
-    fn paper_ws_declarations_and_moderation_are_not_tool_use() {
+    fn codex_reasoning_echo_binds_the_retained_turn_id_and_every_payload_field() {
         use serde_json::json;
-        let task = Some("paper-reading-v2:abcde123abcde123abcde123abcde123");
+        let mut sent = json!({
+            "id":"piece", "type":"reasoning", "summary":[], "content":[],
+            "encrypted_content":"opaque", "metadata":{"turn_id":"sample"},
+            "internal_chat_message_metadata_passthrough":{"turn_id":"sample"}
+        });
+        let mut echo = sent.clone();
+        echo.as_object_mut().unwrap().remove("metadata");
+        echo.as_object_mut().unwrap().remove("content");
+        let digest = hash_openai_reasoning_item_sha384;
+        assert_eq!(digest(&sent), digest(&echo));
+        for (key, replacement) in [
+            ("id", json!("changed")),
+            ("summary", json!([{}])),
+            ("encrypted_content", json!("different")),
+            ("content", json!([{}])),
+            ("metadata", json!({"turn_id":"other"})),
+            ("metadata", json!({"turn_id":"sample","extra":1})),
+            ("internal_chat_message_metadata_passthrough", json!({"turn_id":"other"})),
+            ("other", json!(true)),
+        ] {
+            let mut altered = sent.clone();
+            altered[key] = replacement;
+            assert_ne!(digest(&altered), digest(&echo), "{key}");
+        }
+        sent.as_object_mut().unwrap().remove("internal_chat_message_metadata_passthrough");
+        echo.as_object_mut().unwrap().remove("internal_chat_message_metadata_passthrough");
+        assert_ne!(digest(&sent), digest(&echo));
+    }
+
+    #[test]
+    fn codex_declarations_and_moderation_are_passive_on_both_transports() {
+        use serde_json::json;
+        let ws = ToolTransport::for_request("chatgpt.com", crate::policy::CODEX_WS);
+        let http = ToolTransport::for_request("chatgpt.com", crate::policy::CODEX_POST);
         let request = json!({"type":"response.create","input":[
             {"type":"additional_tools","role":"developer","tools":[{"name":"count"}]},
             {"type":"message","role":"user","content":[{"type":"input_text","text":"Study the graph."}]}
@@ -39220,42 +39290,46 @@ data: {}
                 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"The segment is horizontal."}]}
             ]
         }});
-        let check = |id: Option<&str>, req: &Value, body: &str, clean| {
-            observed_tool_activity_for_task(
-                id, Some(req), body.as_bytes(), ResponseBodyFraming::Auto, clean,
+        let check = |stream, req: &Value, body: &str, clean| {
+            observed_tool_activity_for_stream(
+                stream, Some(req), body.as_bytes(), ResponseBodyFraming::Auto, clean,
             )
         };
-        let mut meta = paired_moderation_metadata("wave");
-        let field = "openai_chatgpt_moderation_metadata";
-        meta["metadata"][field]["generation"] = json!({});
+        let meta = paired_moderation_metadata("wave");
         let body = format!("{created}\n{meta}\n{done}\n");
         assert!(request_has_tools(&request));
-        assert_eq!(check(task, &request, &body, true), Some(false));
-        assert_eq!(check(task, &request, &body, false), None);
-        for other in [None, Some("paper-reading-v1:abcde123abcde123abcde123abcde123"),
-            Some("paper-reading-v2:abcde123abcde123abcde123abcde12z"), Some("paper-reading-v2:")] {
+        assert_eq!(check(ws, &request, &body, true), Some(false));
+        assert_eq!(check(ws, &request, &body, false), None);
+        for other in [
+            ToolTransport::for_request("example.invalid", crate::policy::CODEX_WS),
+            ToolTransport::for_request("chatgpt.com", "WS /unrelated HTTP/1.1"),
+            http,
+        ] {
             assert_eq!(check(other, &request, &body, true), None);
-        }
-        let continuation = format!("{}:{}", task.unwrap(), "d".repeat(64));
-        let linked = Some(continuation.as_str());
-        assert_eq!(check(linked, &request, &body, true), Some(false));
-        for suffix in ["".into(), "d".repeat(63), "d".repeat(65), "z".repeat(64)] {
-            let bad = format!("{}:{suffix}", task.unwrap());
-            assert_eq!(check(Some(&bad), &request, &body, true), None);
         }
         let mut rest = request.clone();
         rest.as_object_mut().unwrap().remove("type");
-        assert_eq!(check(task, &rest, &body, true), None);
+        assert_eq!(check(ws, &rest, &body, true), None);
         let sse = format!("data: {created}\n\ndata: {meta}\n\ndata: {done}\n\n");
-        assert_eq!(check(task, &request, &sse, true), None);
+        assert_eq!(check(ws, &request, &sse, true), None);
         let call = json!({"type":"response.output_item.done","output_index":0,"item":{
             "type":"function_call","name":"count","arguments":"{}","call_id":"item"
         }});
-        assert_eq!(check(task, &request, &format!("{call}\n{body}"), true), Some(true));
-        assert_eq!(check(linked, &request, &format!("{call}\n{body}"), true), Some(true));
+        assert_eq!(check(ws, &request, &format!("{call}\n{body}"), true), Some(true));
+        // Codex can fall back to HTTP after its WebSocket connection closes.
+        assert_eq!(check(http, &rest, &sse, true), None);
+        rest["stream"] = json!(false);
+        assert_eq!(check(http, &rest, &sse, true), None);
+        rest["stream"] = json!(true);
+        assert_eq!(check(http, &rest, &sse, true), Some(false));
+        assert_eq!(check(ToolTransport::Other, &rest, &sse, true), None);
+        assert_eq!(check(ws, &rest, &sse, true), None);
+        assert_eq!(check(http, &request, &sse, true), None);
+        assert_eq!(check(http, &rest, &sse, false), None);
+        assert_eq!(check(http, &rest, &format!("data: {call}\n\n{sse}"), true), Some(true));
         let mut search = request.clone();
         search["web_search_options"] = json!({});
-        assert_eq!(check(task, &search, &body, true), None);
+        assert_eq!(check(ws, &search, &body, true), None);
         for (pointer, value) in [
             ("/response_id", json!("another")),
             ("/metadata/openai_chatgpt_moderation_metadata/tool_call", json!({"item":1})),
@@ -39264,21 +39338,22 @@ data: {}
             let mut altered = meta.clone();
             *altered.pointer_mut(pointer).unwrap() = value;
             let stream = format!("{created}\n{altered}\n{done}\n");
-            assert_ne!(check(task, &request, &stream, true), Some(false));
+            assert_ne!(check(ws, &request, &stream, true), Some(false));
+            let bad = format!("data: {created}\n\ndata: {altered}\n\ndata: {done}\n\n");
+            assert_ne!(check(http, &rest, &bad, true), Some(false));
         }
         let setup = json!({"type":"response.create","generate":false,"input":[]});
         let warm = json!({"type":"response.completed","response":{
             "id":"begin","model":"sample","status":"completed","output":[]
         }});
-        assert_eq!(check(task, &setup, &warm.to_string(), true), Some(false));
-        assert_eq!(check(task, &request, &warm.to_string(), true), None);
+        assert_eq!(check(ws, &setup, &warm.to_string(), true), Some(false));
+        assert_eq!(check(ws, &request, &warm.to_string(), true), None);
     }
 
     #[test]
     fn audio_ws_activity_recognizes_only_passive_generation_metadata() {
         use serde_json::json;
         let turns = crate::audio_request::tests::continuation_turns();
-        let task = Some("audio-v4:fixture");
         let created =
             json!({"type":"response.created","response":{"id":"fixture","model":"sample"}});
         let terminal = json!({"type":"response.completed","response":{
@@ -39288,8 +39363,8 @@ data: {}
         }});
         let inspect = |record: &Value, middle: &str, clean| {
             let stream = format!("{created}\n{record}\n{middle}{terminal}\n");
-            observed_tool_activity_for_task(
-                task,
+            observed_tool_activity_for_stream(
+                ToolTransport::CodexWs,
                 Some(&turns[2]),
                 stream.as_bytes(),
                 ResponseBodyFraming::Auto,
@@ -39371,7 +39446,7 @@ data: {}
             "id":"resp_init","status":"completed","model":"sample","output":[]
         }});
         session.observe_tools(
-            task, Some(&warmup), ready.to_string().as_bytes(), ResponseBodyFraming::Auto, true,
+            ToolTransport::CodexWs, Some(&warmup), ready.to_string().as_bytes(), ResponseBodyFraming::Auto, true,
         );
         for (i, request) in turns.iter().enumerate() {
             let n = i + 1;
@@ -39404,7 +39479,7 @@ data: {}
             facts.response_status = "200 WS (response.completed)".into();
             facts.raw_response_valid = Some(true);
             facts.response_body_sha384 = hex::encode(sha384_bytes(body));
-            session.observe_tools(task, Some(request), body, facts.framing(), true);
+            session.observe_tools(ToolTransport::CodexWs, Some(request), body, facts.framing(), true);
             session.record_primary_turn(
                 &facts, Some(request), body, None, None, true, true, false, true,
             )?;
@@ -39445,14 +39520,20 @@ data: {}
             )
         };
         let activity = |req: &Value, s: &str, clean| {
-            observed_tool_activity(Some(req), s.as_bytes(), ResponseBodyFraming::Sse, clean)
+            observed_tool_activity_for_stream(
+                ToolTransport::CodexHttp, Some(req), s.as_bytes(), ResponseBodyFraming::Sse, clean,
+            )
         };
+        let unbound = |req: &Value| observed_tool_activity(
+            Some(req), stream(&record).as_bytes(), ResponseBodyFraming::Sse, true,
+        );
+        assert_eq!(unbound(&request), None);
         assert_eq!(activity(&request, &stream(&record), true), Some(false));
         assert_eq!(activity(&request, &stream(&record), false), None);
         let follow_up = |event: &Value| {
             let req = crate::audio_request::tests::follow_up_turns();
             let bytes = format!("{created}\n{event}\n{completed}\n");
-            observed_tool_activity_for_task(Some("audio-v3:sample"), Some(&req[2]),
+            observed_tool_activity_for_stream(ToolTransport::CodexWs, Some(&req[2]),
                 bytes.as_bytes(), ResponseBodyFraming::Auto, true)
         };
         assert_eq!(follow_up(&record), Some(false));
@@ -39476,14 +39557,12 @@ data: {}
         assert_eq!(activity(&ordinary, &stream(&record), true), None);
         let (first, second) = crate::audio_request::tests::pair();
         for req in [first, second] {
-            let handoff_activity = |event: &Value| observed_tool_activity_for_task(
-                Some("audio-v2:demo"), Some(&req), stream(event).as_bytes(), ResponseBodyFraming::Sse, true,
-            );
-            assert_eq!(handoff_activity(&record), Some(false));
-            assert_eq!(activity(&req, &stream(&record), true), None);
+            assert_eq!(activity(&req, &stream(&record), true), Some(false));
+            assert_eq!(activity(&req, &stream(&paired), true), None);
+            assert_eq!(unbound(&req), None);
             let mut other = record.clone();
             other["response_id"] = json!("resp_11");
-            assert_eq!(handoff_activity(&other), None);
+            assert_eq!(activity(&req, &stream(&other), true), None);
         }
         assert_eq!(
             activity(&request, &format!("data: {record}\n\n"), true),

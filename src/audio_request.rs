@@ -2,7 +2,9 @@
 //! handoff with a WebSocket follow-up. The relying party pins the contexts and checks the
 //! expected prompts, intermediate answer, signer, audio digest, task and output.
 
-use crate::policy::parse_json_value_no_duplicate_keys;
+use crate::policy::{
+    CODEX_POST as ENDPOINT, CODEX_WS as WS_ENDPOINT, parse_json_value_no_duplicate_keys,
+};
 use crate::tls13::sha384_bytes;
 use ::base64::{
     Engine,
@@ -49,9 +51,6 @@ pub struct AudioContinuation {
     pub output_sha384: String,
     pub prompt_sha384: String,
 }
-
-const ENDPOINT: &str = "POST /backend-api/codex/responses HTTP/1.1";
-const WS_ENDPOINT: &str = "WS /backend-api/codex/responses HTTP/1.1";
 
 fn digest(text: &str) -> String {
     hex::encode(sha384_bytes(text.as_bytes()))

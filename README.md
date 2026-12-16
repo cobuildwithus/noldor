@@ -206,7 +206,7 @@ This creates `verifier.pqkey.json` (`0o600`) and exports the public verifying ke
 ### 2. Run a CLI Inside an Isolated Clean Sandbox (`claude`, `codex`, or `agy`)
 
 ```bash
-# OpenAI Codex over WebSockets (gpt-6.3-astra, high reasoning, QS-2 JWT nullifier)
+# Codex with ChatGPT sign-in over streaming HTTP (gpt-6.3-astra, high reasoning)
 ./target/release/noldor run \
   --provider codex \
   --model gpt-6.3-astra \
@@ -218,24 +218,24 @@ This creates `verifier.pqkey.json` (`0o600`) and exports the public verifying ke
   --out-dir ./out-codex \
   --prompt "Explain post-quantum ML-KEM in two sentences."
 
-# Claude Code (claude-opus-5-5, high reasoning, commit-before-decrypt)
+# Claude Code (claude-opus-5-5, xhigh reasoning, commit-before-decrypt)
 ./target/release/noldor run \
   --provider claude \
   --model claude-opus-5-5 \
-  --reasoning-effort high \
-  --task-id task-001 \
+  --reasoning-effort xhigh \
+  --task-id task-002 \
   --commit-before-decrypt \
   --verifier 127.0.0.1:7443 \
   --verifier-pubkey verifier.pqpub.json \
   --out-dir ./out-claude \
   --prompt "Explain post-quantum ML-KEM in two sentences."
 
-# Google Antigravity CLI (gemini-4-neon-high, built-in pure-Rust loopback CONNECT shim)
+# Google Antigravity CLI (Gemini 4 Neon, xhigh reasoning)
 ./target/release/noldor run \
   --provider agy \
-  --model gemini-4-neon \
-  --reasoning-effort high \
-  --task-id task-001 \
+  --model gemini-4-neon-xhigh \
+  --reasoning-effort xhigh \
+  --task-id task-003 \
   --commit-before-decrypt \
   --verifier 127.0.0.1:7443 \
   --verifier-pubkey verifier.pqpub.json \
@@ -263,6 +263,8 @@ PIN="${WESTMARCH_CONFIG_DIR:-$HOME/.config/westmarch}/verifier.pqpub.json"
 This sends the session through `verifier.westmarch.org:9444` and pins its key. The preset enables summary mode, redacts prompt and output text from the signed summary, scrubs home paths in the default PII mode, and commits before decryption. Reasoning effort defaults to high. To use a particular signed-in account, supply `--source-profile` with its profile directory.
 
 Use `--allow-tools` only for trusted work. Westmarch research requires actual tool calls across multiple turns and a completed answer. A successful local verification does not guarantee acceptance. Assign each parallel worker its own task and output directory. If the verifier returns `task_id_already_used`, recover the original receipt or contact the task issuer.
+
+Check the exit status and require `all_receipts_verified: true` in the JSON report before using any receipt. A failed connection can invalidate a run even if a later attempt produces a signed answer. An `audit_failed` result means at least one required check failed or could not finish. Do not submit any answer from that run.
 
 The JSON report separates `summary_receipts_count` from `summary_turns_count`. In summary mode the legacy `receipts_count` counts turns. After checking the result, pass the signed file listed in `summary_receipt_files` to `westmarch attest <entry> <summary-file>`. Noldor does not upload it automatically. Keep the audit archive, its key, and the run report private.
 

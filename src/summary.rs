@@ -3953,8 +3953,8 @@ fn verify_turns_against_summary(
                 }
             }
             if summary.payload.tool_calls_seen == Some(false)
-                && crate::protocol::observed_tool_activity_for_task(
-                    summary.payload.task_id.as_deref(),
+                && crate::protocol::observed_tool_activity_for_stream(
+                    crate::protocol::ToolTransport::for_request(&summary.payload.host, &turn.leaf.request_line),
                     Some(&request),
                     &resp_bytes,
                     crate::policy::ResponseBodyFraming::Auto,
