@@ -369,6 +369,8 @@ For a dedicated two-turn session, use an `audio-v2:` task with keep-alive enable
 
 #### Parallel audio sessions
 
+The audio relay can repeat the initial WebSocket upgrade once if the close audit proves the upstream returned no application bytes and sent a clean TLS close. The new connection must pass the usual checks. This happens before the first model request. Keep model retries disabled.
+
 Give each recording a distinct task ID, relay port and output directory. Keep the turns for one recording in order on its own connection. Bound the number of active recordings by the service and account limits. Drain running sessions before renewing shared access.
 
 On graceful shutdown, `noldor relay` exits with status `5` if the local privacy guard rejected a request. Discard that recording and leave it out of automatic retries. A client may otherwise see only a closed socket. Exit status alone never proves that a recording was verified.

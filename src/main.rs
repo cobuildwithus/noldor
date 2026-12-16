@@ -8362,7 +8362,7 @@ async fn handle_local_ws_socket(
     // BEFORE returning `raw_101_head` to this handler.
     let upgrade = match ctx
         .daemon
-        .open_ws_session_with_guards(
+        .open_ws_session_with_setup_recovery(
             &split,
             || revalidate_admitted_request_pre_send(&ctx, &split, &[], "WS upgrade"),
             |raw_head| {
