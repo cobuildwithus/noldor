@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use streaming HTTP for isolated Codex runs with ChatGPT sign-in. Recognize passive response metadata across verified tasks and keep native tool sessions linked when Codex omits redundant turn metadata.
 - Make Codex audio template hashes reproducible across fresh runs with typed message metadata. Accept typed reply metadata in two-turn handoffs only when the first answer matches. Keep developer instructions, provenance, and file order bound. Earlier single-turn receipts still verify.
 - Give Claude Code and Antigravity time to receive the first byte of a verified response. Keep the shorter idle timeout after the stream starts.
-- Stop on terminal verifier rejections and report the original cause even if a provider retries. Fail on incomplete connection audits or a started summary-only audio session missing its required proof. The signed fields and daemon protocol remain unchanged.
+- Stop on terminal verifier rejections and report the original cause even if a provider retries. Fail on incomplete connection audits or a started summary-only audio session missing its required proof. The signed receipt fields are unchanged.
+- Upgrade verifiers before relays. The verifier also supports protocol v6 for clients that independently compute the earlier audio and tool summaries. New relays require protocol v7 and stop before dispatch on older verifiers.
 - Support PostgreSQL Unix sockets when local plaintext is explicitly enabled. The default still requires TLS.
 
 ## [0.4.24] - 2026-12-16

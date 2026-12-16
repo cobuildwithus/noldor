@@ -124,8 +124,9 @@ use crate::{
     },
 };
 
-/// Version 6 negotiates release policy, streaming credit and link-owned Ferret budgets.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 6;
+/// Version 7 uses endpoint-based tool classification and typed audio templates.
+/// Version 6 clients compute different summary pins with the same wire layout.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 7;
 pub const MIN_DAEMON_PROTOCOL_VERSION: u32 = 6;
 
 /// Maximum upstream RFC 6455 keepalive `Ping` frames answered with `Pong` within a single
@@ -10485,9 +10486,32 @@ pub(crate) enum ToolTransport {
     Other,
     CodexWs,
     CodexHttp,
+    V6Codex { websocket_controls: bool, handoff: bool },
 }
 
 impl ToolTransport {
+    // Old relays independently check the summary. They only recognized
+    // WebSocket control events on paper and audio tasks. Keep this exception
+    // behind the negotiated version and the same signed endpoint checks.
+    fn for_relay(self, version: u32, task: Option<&str>) -> Self {
+        if version != 6 || self == Self::Other {
+            return self;
+        }
+        let paper = task.and_then(|s| s.strip_prefix("paper-reading-v2:")).is_some_and(|id| {
+            let hex = |s: &str, n| s.len() == n
+                && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            match id.split_once(':') {
+                Some((paper, link)) => hex(paper, 32) && hex(link, 64),
+                None => hex(id, 32),
+            }
+        });
+        Self::V6Codex {
+            websocket_controls: self == Self::CodexWs
+                && (paper || crate::audio_request::requires_audio_websocket(task)),
+            handoff: crate::audio_request::is_handoff(task),
+        }
+    }
+
     pub(crate) fn for_request(host: &str, line: &str) -> Self {
         match (host, line) {
             ("chatgpt.com", crate::policy::CODEX_WS) => Self::CodexWs,
@@ -10515,7 +10539,8 @@ pub(crate) fn observed_tool_activity_for_stream(
     clean: bool,
 ) -> Option<bool> {
     let is_sse_body = is_sse_framing_for_body(body, framing);
-    let codex_ws = stream == ToolTransport::CodexWs
+    let codex_ws = matches!(stream, ToolTransport::CodexWs
+        | ToolTransport::V6Codex { websocket_controls: true, .. })
         && !is_sse_body
         && request.is_some_and(|r| r["type"] == "response.create");
     let codex_sse = stream == ToolTransport::CodexHttp
@@ -10534,7 +10559,9 @@ pub(crate) fn observed_tool_activity_for_stream(
             SingleTranscript::Found(field, items) => {
                 let mut activity = Some(false);
                 for item in items.iter() {
-                    let current = if field == "input" {
+                    let typed_v6 = matches!(stream, ToolTransport::V6Codex { .. })
+                        && item.get(crate::audio_request::MESSAGE_META).is_some();
+                    let current = if field == "input" && !typed_v6 {
                         codex_input_activity(item)
                     } else {
                         item_activity(item)
@@ -10605,14 +10632,15 @@ pub(crate) fn observed_tool_activity_for_stream(
     let codex = codex_ws || codex_sse;
     // Legacy audio requests omit stream. Keep their prompt-only exception
     // confined to the same endpoint and narrowly shaped inputs.
-    let track_response = codex || (stream == ToolTransport::CodexHttp
-        && is_sse_body
-        && request.is_some_and(|req| {
-            req.get("stream").is_none()
-                && req.get("type").is_none()
-                && (crate::audio_request::isolated_input(req).is_some()
-                    || crate::audio_request::is_handoff_input(req))
-        }));
+    let track_response = codex || (is_sse_body && request.is_some_and(|req| match stream {
+        ToolTransport::CodexHttp => req.get("stream").is_none()
+            && req.get("type").is_none()
+            && (crate::audio_request::isolated_input(req).is_some()
+                || crate::audio_request::is_handoff_input(req)),
+        ToolTransport::V6Codex { handoff, .. } => crate::audio_request::isolated_input(req).is_some()
+            || (handoff && crate::audio_request::is_handoff_input(req)),
+        _ => false,
+    }));
     let mut response_id = None;
     let mut saw_gemini_nested_response = false;
     let mut skipped_gemini_metadata_trailer = false;
@@ -19450,7 +19478,7 @@ async fn run_verifier_connection_with_timeouts(
                     HandshakeParams::Sha256 { h_ch_sf, .. } => h_ch_sf.as_slice(),
                 };
                 let verifier_conn_uid = connection_uid(&uid_nonce, h_ch_sf_bytes, conn_id);
-                let summary = SessionSummaryAccumulator::new(
+                let mut summary = SessionSummaryAccumulator::new(
                     &host,
                     conn_id,
                     cipher_suite,
@@ -19458,6 +19486,9 @@ async fn run_verifier_connection_with_timeouts(
                     server_cert_leaf_sha384,
                     config.model_policy.as_ref().is_some_and(|m| m.is_active()),
                 );
+                if negotiated_protocol_version == 6 {
+                    summary.audio = crate::audio_request::AudioSession::legacy();
+                }
                 sessions.insert(
                     conn_id,
                     ActiveTlsSession {
@@ -22321,7 +22352,8 @@ async fn run_verifier_connection_with_timeouts(
                         session.summary.any_tools_seen |= entry.tool_calls_seen == Some(true);
                     }
                     session.summary.observe_tools(
-                        ToolTransport::for_request(&facts.host, &facts.request_line),
+                        ToolTransport::for_request(&facts.host, &facts.request_line)
+                            .for_relay(negotiated_protocol_version, facts.task_id.as_deref()),
                         parsed_req_val.as_ref().ok(),
                         &parsed_resp_body,
                         http_resp_framing,
@@ -25463,7 +25495,8 @@ async fn run_verifier_connection_with_timeouts(
                 // `--enforce-unique-task-nullifier`!
                 if is_eligible_ws_generation {
                     session.summary.observe_tools(
-                        ToolTransport::for_request(&facts.host, &facts.request_line),
+                        ToolTransport::for_request(&facts.host, &facts.request_line)
+                            .for_relay(negotiated_protocol_version, facts.task_id.as_deref()),
                         Some(ws_request),
                         resp_body,
                         ResponseBodyFraming::Auto,
@@ -37320,7 +37353,7 @@ mod tests {
     #[test]
     fn v041_protocol_six_hello_wire_layout() -> Result<()> {
         let hello = ClientMsg::DaemonHello {
-            protocol_version: DAEMON_PROTOCOL_VERSION,
+            protocol_version: MIN_DAEMON_PROTOCOL_VERSION,
             release_policy: ReleasePolicy::SignedPerTurn,
             streaming_window_records: 3,
             streaming_window_bytes: 65536,
@@ -39485,6 +39518,15 @@ data: {}
         assert!(request_has_tools(&request));
         assert_eq!(check(ws, &request, &body, true), Some(false));
         assert_eq!(check(ws, &request, &body, false), None);
+        let paper = format!("paper-reading-v2:{}", "a".repeat(32));
+        let linked = format!("{paper}:{}", "d".repeat(64));
+        for task in [paper.as_str(), linked.as_str(), "audio-v3:sample"] {
+            assert_eq!(check(ws.for_relay(6, Some(task)), &request, &body, true), Some(false));
+        }
+        for task in [None, Some("paper-reading-v2:unexpected"), Some("ballot")] {
+            assert_eq!(check(ws.for_relay(6, task), &request, &body, true), None);
+            assert_eq!(check(ws.for_relay(7, task), &request, &body, true), Some(false));
+        }
         for other in [
             ToolTransport::for_request("example.invalid", crate::policy::CODEX_WS),
             ToolTransport::for_request("chatgpt.com", "WS /unrelated HTTP/1.1"),
@@ -39508,6 +39550,9 @@ data: {}
         rest["stream"] = json!(true);
         assert_eq!(check(http, &rest, &sse, true), Some(false));
         assert_eq!(check(ToolTransport::Other, &rest, &sse, true), None);
+        assert_eq!(check(http.for_relay(6, Some(&paper)), &rest, &sse, true), None);
+        assert_eq!(check(http.for_relay(7, None), &rest, &sse, true), Some(false));
+        assert_eq!(check(ws.for_relay(6, None), &request, &format!("{call}\n{body}"), true), Some(true));
         assert_eq!(check(ws, &rest, &sse, true), None);
         assert_eq!(check(http, &request, &sse, true), None);
         assert_eq!(check(http, &rest, &sse, false), None);
@@ -57619,8 +57664,8 @@ data: {}
             );
         }
 
-        // 8. [R7-Pr-M16 + R7-N-M6] Protocol version and minimum move together.
-        assert_eq!(DAEMON_PROTOCOL_VERSION, 6);
+        // The v7 handshake keeps v6 field layout and selects new summary semantics.
+        assert_eq!(DAEMON_PROTOCOL_VERSION, 7);
         assert_eq!(MIN_DAEMON_PROTOCOL_VERSION, 6);
 
         // 9. [R7-N-M8] `build_turn_leaf_record` aligns request_line cap to shared 16 KiB

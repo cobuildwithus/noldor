@@ -187,7 +187,7 @@ fn normalize_metadata(metadata: &mut Value) -> Option<()> {
     Some(())
 }
 
-const MESSAGE_META: &str = "internal_chat_message_metadata_passthrough";
+pub(crate) const MESSAGE_META: &str = "internal_chat_message_metadata_passthrough";
 
 fn message_stamp(meta: &Value) -> bool {
     meta["turn_id"].as_str().is_some_and(uuid) && meta["create_time"].is_number()
@@ -584,6 +584,7 @@ enum WsProgress {
 // compute this state from their independently authenticated requests.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AudioSession {
+    legacy: bool,
     opening: Option<Opening>,
     ws: Option<WsProgress>,
     evidence: Option<AudioRequest>,
@@ -591,6 +592,10 @@ pub(crate) struct AudioSession {
 }
 
 impl AudioSession {
+    pub(crate) fn legacy() -> Self {
+        Self { legacy: true, ..Self::default() }
+    }
+
     fn record_ws(&mut self, index: usize, body: &Value, answer: &str, continuation: bool) -> Option<()> {
         let prior = self.ws.take();
         let (prefix, user, prompt) = ws_input(index, body)?;
@@ -657,6 +662,24 @@ impl AudioSession {
     ) {
         self.evidence = None;
         self.prompt = None;
+        if self.legacy {
+            if is_isolated(task) {
+                if index == 0 {
+                    self.evidence = body.and_then(|b| {
+                        isolated_commitment(task, host, line, b, Template::LegacyIsolated)
+                    });
+                }
+                return;
+            }
+            // v6 handoffs and ordered prompts rejected typed user and reply items.
+            if body.and_then(|b| b["input"].as_array()).is_some_and(|items| {
+                items.iter().any(|i| i["role"] != "developer" && i.get(MESSAGE_META).is_some())
+            }) {
+                self.opening = None;
+                self.ws = None;
+                return;
+            }
+        }
         if is_prompt(task) {
             if index == 0 && host == "chatgpt.com" && line == WS_ENDPOINT {
                 self.prompt = body.and_then(prompt_commitment).map(|p| p.0);
@@ -1262,6 +1285,11 @@ pub(crate) mod tests {
             audio.matches_isolated_turn(task, "chatgpt.com", ENDPOINT, req, &question)
         };
         assert_ne!(current, legacy);
+        let mut session = AudioSession::legacy();
+        session.record(0, task, "chatgpt.com", ENDPOINT, Some(&body), "answer");
+        assert_eq!(session.evidence(true), Some(&legacy));
+        session.record(1, task, "chatgpt.com", ENDPOINT, Some(&body), "answer");
+        assert!(session.evidence(true).is_none());
         assert!(verifies(&legacy, &body));
         stamp(&mut body, 2);
         assert_eq!(proof(&body).unwrap(), current);

@@ -203,6 +203,8 @@ RUSTFLAGS="--cfg aes_armv8 --cfg polyval_armv8 --cfg noldor_arm_hashes" \
 
 This creates `verifier.pqkey.json` (`0o600`) and exports the public verifying key `verifier.pqpub.json` for relays and offline verifiers to pin.
 
+On shutdown the verifier stops accepting new connections and gives existing connections 30 seconds to finish. Set `--drain-timeout-secs` to a value from 1 to 3600 for longer sessions. For example, a service running parallel audio reviews can allow 900 seconds and set systemd's `TimeoutStopSec=960` so the verifier can finish its own shutdown first. This setting does not extend idle or session deadlines.
+
 ### 2. Run a CLI Inside an Isolated Clean Sandbox (`claude`, `codex`, or `agy`)
 
 ```bash
@@ -286,7 +288,7 @@ The JSON report separates `summary_receipts_count` from `summary_turns_count`. I
 
 ### 4. Zero-Retention Summary Mode, Selective Reveal & Cloud-Agnostic Docker (`v0.2.0+`)
 
-Protocol v6 requires matching Relay and Verifier wire versions. Relay and Run select deferred session signing with `--summary-only` or `--deferred-summary-signing`. Relay checks each acknowledgement against local turn facts before releasing a commit-before-decrypt response. At close it verifies one Dual-PQ summary signature. Pass `--signed-per-turn` to require a signed receipt for every turn.
+Roll out the verifier before updating clients. A v7 verifier uses the earlier summary rules with v6 relays. A v7 relay stops at the handshake with a v6 verifier. Relay and Run select deferred session signing with `--summary-only` or `--deferred-summary-signing`. Relay checks each acknowledgement against local turn facts before releasing a commit-before-decrypt response. At close it verifies one Dual-PQ summary signature. Pass `--signed-per-turn` to require a signed receipt for every turn.
 
 To compare the response windows over simulated latency, run `noldor self-bench --turns 3 --summary-only --simulated-rtt-ms 40 --window-records 1` and repeat with `--window-records 64`. The report includes directional wire bytes, signature count, elapsed time and peak RSS.
 
@@ -477,7 +479,7 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 |---|---|---|---|
 | **Crate & CLI SemVer** | `0.4.25` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
-| **Daemon Wire Protocol** | `6` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Checked during `DaemonHello`; incompatible Relay/Verifier wire versions fail fast with an explicit mismatch error. |
+| **Daemon Wire Protocol** | `7` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Upgrade verifiers first. They accept v6 relays with the earlier summary rules. New relays require v7 before starting a model request. |
 
 Releases are tagged as `vX.Y.Z` on `main` and published under [GitHub Releases](https://github.com/cobuildwithus/noldor/releases).
 
