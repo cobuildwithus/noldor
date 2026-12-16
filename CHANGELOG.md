@@ -5,6 +5,10 @@ All notable changes to `noldor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.19] - 2026-12-15
+
+- Report tool activity for Westmarch paper reviews when Codex sends a tool catalog, an empty setup turn or passive moderation events. Unknown data still leaves the verdict undecided. A tool call still takes precedence. Receipt formats and verifier protocol v6 are unchanged.
+
 ## [0.4.18] - 2026-12-15
 
 - Allow 64 concurrent direct loopback connections by default. Explicit limits and defaults for remote and proxied clients are unchanged.
