@@ -10371,7 +10371,7 @@ fn codex_input_activity(item: &Value) -> Option<bool> {
         }
         if item["type"] == "message"
             && item["role"] == "user"
-            && fields.keys().all(|k| matches!(k.as_str(), "id" | "role" | "type" | "content"))
+            && crate::audio_request::user_message_fields(item, true)
             && let Some([audio, text]) = item["content"].as_array().map(Vec::as_slice)
             && audio["type"] == "input_audio"
             && audio.as_object()?.len() == 2
