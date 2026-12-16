@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.21] - 2026-12-15
+
+- Release large WebSocket request buffers earlier when signing deferred session summaries. Signed per-turn receipts retain the original bytes.
+- Return exit status 6 when the verifier withholds an audio follow-up response. The relay still fails closed and preserves the generic refusal without revealing the response.
+
 ## [0.4.20] - 2026-12-15
 
 - Add opt-in numerical review receipts with an isolated worker, a bounded interpreter and exact input and output hashes. Use `noldor review-runner` to reproduce the calculations offline.

@@ -1087,7 +1087,7 @@ async fn release_turn(
     facts: &TurnSummaryInput,
     kind: TurnKind,
     summary: &SessionSummaryAccumulator,
-    request: &[u8],
+    request: Option<&[u8]>,
     response: &[u8],
     commit: [u8; 48],
     keep_alive_ok: bool,
@@ -1115,6 +1115,7 @@ async fn release_turn(
             keep_alive_ok,
         )));
     }
+    let request = request.context("signed turn requires the original request body")?;
     let payload = facts.receipt(request, response)?;
     let mut signed = PqDualKeypair::with_signing_permit(
         Arc::clone(keypair),
@@ -17681,6 +17682,27 @@ pub struct VerifierDaemonSummary {
 
 pub const UPSTREAM_RETRYABLE: &str = "UPSTREAM_RETRYABLE";
 const CBD_REJECTED: &str = "POLICY_REJECTED: cbd_response_policy_rejected";
+
+/// The verifier withheld the response. This is neither a transport error
+/// nor evidence of a retryable upstream status.
+#[derive(Debug)]
+pub struct WithheldResponse;
+
+impl std::fmt::Display for WithheldResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "verifier WS turn error: {CBD_REJECTED}")
+    }
+}
+impl std::error::Error for WithheldResponse {}
+
+fn ws_turn_error(message: String) -> anyhow::Error {
+    if message == CBD_REJECTED {
+        WithheldResponse.into()
+    } else {
+        anyhow!("verifier WS turn error: {message}")
+    }
+}
+
 fn response_policy_error(cbd: bool, detail: impl FnOnce() -> String) -> String {
     if cbd { CBD_REJECTED.into() } else { detail() }
 }
@@ -22308,7 +22330,7 @@ async fn run_verifier_connection_with_timeouts(
                     &facts,
                     kind,
                     &session.summary,
-                    &body,
+                    Some(&body),
                     &receipt_resp_body,
                     body_commit_sha384,
                     keep_alive_ok,
@@ -24311,6 +24333,13 @@ async fn run_verifier_connection_with_timeouts(
                     session.z_disclosure_forbidden = true;
                 }
 
+                // The parsed request is owned. Deferred summaries need only the wire
+                // length and digest once the frame and any delta base are ready.
+                let request_body_bytes = body.len();
+                let request_body_sha384 = hex::encode(sha384_bytes(&body));
+                let receipt_request = (negotiated.release_policy == ReleasePolicy::SignedPerTurn)
+                    .then_some(body);
+
                 // Encrypt or QS-1 prove the masked client RFC 6455 frame!
                 let body_commit_sha384: [u8; 48];
                 if strict_body_zk {
@@ -24413,6 +24442,7 @@ async fn run_verifier_connection_with_timeouts(
                     }
                     body_commit_sha384 =
                         compute_body_commit_sha384(conn_id, turn_id, &ws_frame_bytes, &records);
+                    drop(ws_frame_bytes);
                 } else {
                     let records = session
                         .client_key_mat
@@ -24435,6 +24465,7 @@ async fn run_verifier_connection_with_timeouts(
                     }
                     body_commit_sha384 =
                         compute_body_commit_sha384(conn_id, turn_id, &ws_frame_bytes, &records);
+                    drop(ws_frame_bytes);
                     let commit_msg = fast_body_commit_signing_msg(
                         conn_id,
                         turn_id,
@@ -24459,9 +24490,6 @@ async fn run_verifier_connection_with_timeouts(
                     };
                     send_ctrl(&mut ctrl, &records_msg).await?;
                 }
-
-                // The masked request can be large. Release it before waiting for upstream.
-                drop(ws_frame_bytes);
 
                 // Streaming server WS record decryption & CodexWsTurnTracker loop
                 let mut tracker = CodexWsTurnTracker::new_with_warmup(is_ws_warmup);
@@ -25197,7 +25225,7 @@ async fn run_verifier_connection_with_timeouts(
                 let retain_ws_raw_bodies = !config.zero_retention
                     && other_retained_after_seal
                         .saturating_add(session.last_request_body.as_ref().map_or(0, |body| body.len()))
-                        .saturating_add(body.len())
+                        .saturating_add(request_body_bytes)
                         .saturating_add(receipt_resp_body.len())
                         <= MAX_LINK_RETAINED_BODY_BYTES;
                 {
@@ -25270,8 +25298,8 @@ async fn run_verifier_connection_with_timeouts(
                         request_headers_masked: ws_ref.upgrade_headers_masked.clone(),
                         record0_masked_sha384: ws_ref.upgrade_record0_masked_sha384.clone(),
                         secret_header_names: ws_ref.validated_upgrade.secret_header_names.clone(),
-                        request_body_sha384: hex::encode(sha384_bytes(&body)),
-                        request_body_bytes: body.len(),
+                        request_body_sha384,
+                        request_body_bytes,
                         request_model: req_model,
                         request_prompt_preview: req_prompt_preview,
                         request_body_encoding: "identity".to_string(),
@@ -25444,7 +25472,7 @@ async fn run_verifier_connection_with_timeouts(
                     &facts,
                     kind,
                     &session.summary,
-                    &body,
+                    receipt_request.as_ref().map(|request| request.as_slice()),
                     &receipt_resp_body,
                     body_commit_sha384,
                     keep_alive_ok,
@@ -33405,7 +33433,7 @@ impl RelayDaemonInner {
                         );
                     }
                     ctrl_guard.disarm();
-                    bail!("verifier WS turn error: {message}");
+                    return Err(ws_turn_error(message));
                 }
                 Ok(other) => {
                     self.daemon_broken = true;
@@ -37533,6 +37561,10 @@ mod tests {
             response_policy_error(true, || panic!("withheld detail must not be evaluated")),
         ];
         assert!(errors.iter().all(|message| message == CBD_REJECTED));
+        let error = ws_turn_error(CBD_REJECTED.into());
+        assert!(error.is::<WithheldResponse>());
+        assert!(!error.is::<UpstreamRetryable>());
+        assert!(!ws_turn_error(format!("other {CBD_REJECTED}")).is::<WithheldResponse>());
         assert!(ws_response_model_error(None, Some("model-a"), Some("model-a"), true).is_none());
         assert_ne!(
             ws_response_model_error(None, Some("model-a"), Some("model-b"), false).as_deref(),
@@ -39573,7 +39605,7 @@ data: {}
                 &facts,
                 TurnKind::Primary,
                 &summary,
-                &body.request_body,
+                Some(&body.request_body),
                 &body.response_body,
                 commit,
                 true,
@@ -39601,7 +39633,7 @@ data: {}
                 &facts,
                 TurnKind::Primary,
                 &summary,
-                &body.request_body,
+                None,
                 &body.response_body,
                 commit,
                 true,

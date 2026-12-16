@@ -827,6 +827,10 @@ fn cli_exit_status(result: Result<()>) -> Result<std::process::ExitCode> {
             eprintln!("{RelayPrivacyBlock}");
             Ok(std::process::ExitCode::from(5))
         }
+        Err(error) if error.is::<noldor::protocol::WithheldResponse>() => {
+            eprintln!("{error:#}");
+            Ok(std::process::ExitCode::from(6))
+        }
         Err(error) => Err(error),
     }
 }
@@ -6427,9 +6431,15 @@ impl SummaryFinalizeState {
     }
 }
 
+#[derive(Default)]
+struct FollowUpSocket {
+    opened: AtomicBool,
+    response_withheld: AtomicBool,
+}
+
 #[derive(Clone)]
 struct RelayServerContext {
-    follow_up_socket: Option<Arc<AtomicBool>>,
+    follow_up_socket: Option<Arc<FollowUpSocket>>,
     out_dir_lock: Arc<OutDirExclusiveLock>,
     daemon: RelayDaemon,
     upstream_host: String,
@@ -8922,6 +8932,12 @@ async fn handle_local_ws_socket(
                             }
                             let err_msg = format!("{e:#}");
                             eprintln!("[relay ws conn={ws_conn_id}] turn FAILED: {err_msg}");
+                            if !wrote_any
+                                && e.is::<noldor::protocol::WithheldResponse>()
+                                && let Some(socket) = &ctx.follow_up_socket
+                            {
+                                socket.response_withheld.store(true, Ordering::Release);
+                            }
                             let is_sybil = err_msg.contains("SYBIL_DUPLICATE");
                             let is_policy = err_msg.contains("POLICY_REJECTED");
                             if is_sybil {
@@ -9559,8 +9575,8 @@ async fn handle_local_relay_socket(
 
         // A CLI may retry a closed socket with its full history or switch to
         // HTTP. A follow-up must stay on the original connection.
-        if let Some(opened) = &ctx.follow_up_socket
-            && (!is_websocket_upgrade_request(&raw_head) || opened.swap(true, Ordering::AcqRel))
+        if let Some(socket) = &ctx.follow_up_socket
+            && (!is_websocket_upgrade_request(&raw_head) || socket.opened.swap(true, Ordering::AcqRel))
         {
             raw_head.zeroize();
             write_json_http_error(&mut local_sock, "409 Conflict", "audio_session_required",
@@ -10695,11 +10711,21 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
+                // A withheld response can also prevent the final close audit.
+                // Preserve the failure and its cause, even after HTTP fallback.
+                let withheld = ctx.follow_up_socket.as_ref().is_some_and(|socket| {
+                    socket.response_withheld.load(Ordering::Acquire)
+                }) && secret_leak_errs.is_empty() && pii_errs.is_empty();
                 if !audit_errors.is_empty() {
-                    bail!(
+                    let audit = anyhow::anyhow!(
                         "close-time anti-body-tamper audit failed: {}",
                         audit_errors.join("; ")
                     );
+                    return Err(if withheld {
+                        audit.context(noldor::protocol::WithheldResponse)
+                    } else {
+                        audit
+                    });
                 }
                 if !secret_leak_errs.is_empty() {
                     bail!(
@@ -10727,6 +10753,9 @@ async fn cmd_relay(args: RelayArgs) -> Result<()> {
                         "RECEIPT_WRITE_ERROR: failed to persist receipt/meta/audit file(s): {}",
                         receipt_write_errs.format_joined()
                     );
+                }
+                if withheld {
+                    bail!(noldor::protocol::WithheldResponse);
                 }
                 break;
             }
@@ -14919,6 +14948,18 @@ mod tests {
         assert_eq!(cli_exit_status(block).unwrap(), ExitCode::from(5));
         let unrelated = anyhow::anyhow!(RelayPrivacyBlock.to_string());
         assert!(cli_exit_status(Err(unrelated)).is_err());
+    }
+
+    #[test]
+    fn withheld_audio_response_is_distinct_from_privacy_and_transport_errors() {
+        use noldor::protocol::WithheldResponse;
+        use std::process::ExitCode;
+
+        let audit = anyhow::anyhow!("incomplete close audit").context(WithheldResponse);
+        for error in [anyhow::Error::new(WithheldResponse), audit] {
+            assert_eq!(cli_exit_status(Err(error)).unwrap(), ExitCode::from(6));
+        }
+        assert!(cli_exit_status(Err(anyhow::anyhow!(WithheldResponse.to_string()))).is_err());
     }
 
     #[test]
