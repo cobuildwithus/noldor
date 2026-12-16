@@ -245,6 +245,8 @@ On shutdown the verifier stops accepting new connections and gives existing conn
   --prompt "Explain post-quantum ML-KEM in two sentences."
 ```
 
+Use `--prompt-file` or `--prompt -` for long inputs. Noldor sends Antigravity prompts over 64 KiB through standard input as text. Each prompt, including a follow-up, may contain up to 190,000 UTF-8 bytes. This leaves room for the metadata Antigravity adds before sending the request. For longer inputs use Claude Code or Codex.
+
 With neither `--verifier` nor `--westmarch`, Noldor creates a temporary local verifier for testing. Even if `all_receipts_verified` is true, a receipt with `ephemeral_verifier: true` in the run report cannot be used for Westmarch attestation. Choose the signer before starting work.
 
 #### Westmarch research
@@ -371,6 +373,17 @@ For a dedicated two-turn session, use an `audio-v2:` task with keep-alive enable
 | Instructions attached to the audio | `audio_request.handoff.audio_prompt_sha384` |
 | Final answer | `final_output_sha384` |
 
+#### Codex app server setup
+
+Use a dedicated workspace for each recording and configure it before starting the app server. For ChatGPT sign-in, the Rust helper takes the relay URL ending in `/backend-api/codex` and the same task ID as the relay.
+
+```rust,ignore
+let settings = noldor::sandbox::codex_recording_config_toml(&relay_url, &task_id)?;
+workspace.write_codex_config_toml(&settings)?;
+```
+
+This pins the effort at the request level (`features.reasoning_effort_override=false`), disables app discovery for the recording, and sets both provider retry counts to zero. Specify the requested effort when creating the thread. Verify it in the signed summary. For `audio-v3:`, `audio-v4:` and `prompt-v1:`, the provider uses WebSockets with a 180-second connection timeout so that proof setup can finish. The two earlier formats use streaming HTTP. If you supply your own settings, apply them before opening the thread. Leave the relay running until the recording is complete, require a successful relay exit and verify the signed result.
+
 #### Parallel audio sessions
 
 For audio follow-ups and single-use prompts the relay can repeat the initial WebSocket upgrade once if the close audit proves the upstream returned no application bytes and sent a clean TLS close. The new connection must pass the usual checks. This happens before the first model request. Keep model retries disabled.
@@ -477,7 +490,7 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.25` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.26` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
 | **Daemon Wire Protocol** | `7` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Upgrade verifiers first. They accept v6 relays with the earlier summary rules. New relays require v7 before starting a model request. |
 

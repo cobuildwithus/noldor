@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.26] - 2026-12-16
+
+- Stop a managed provider run as soon as a connection fails its audit. A later retry cannot repair the earlier connection. Keep the first failure reason and continue to allow retries after a clean audit. The verifier protocol, signed receipts and standalone relay are unchanged.
+- Supply an isolated Codex app-server configuration for audio and single-use prompts. Preserve the requested effort, choose the transport from the task, allow time for proof setup and disable provider retries for recordings.
+- Pass Neon’s effort explicitly to Antigravity as well as in the model suffix. Reject conflicting values before starting a session.
+- Stream large Antigravity prompts over standard input. Accept up to 190,000 UTF-8 bytes per prompt, including follow-ups. Reserve room for provider metadata to avoid signing a truncated message. Report Antigravity sign-in timeouts separately from model policy errors.
+
 ## [0.4.25] - 2026-12-16
 
 - Use streaming HTTP for isolated Codex runs with ChatGPT sign-in. Recognize passive response metadata across verified tasks and keep native tool sessions linked when Codex omits redundant turn metadata.
