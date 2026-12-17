@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.31] - 2026-12-17
+
+- Add single-session verified paper-review tools (`--review-tools`, `paper-review-v3:`, protocol v9). The verifier executes bounded Python calculations (`calculate`) and Westmarch archive searches (`lookup`) inside one multi-turn session, enforces exact turn-to-turn prompt and DOI allowlist binding across HTTP and WebSocket reconnects, signs the canonical `review_tools_sha384` commitment in `NoldorSummaryReceipt`, and writes `review-tools.json` alongside the summary receipt.
+- Frame `scripts/review_math.py` socket responses with explicit `OK`/`ERR` status lines so worker crashes report `unavailable` instead of `invalid_script`, and give archive lookups a dedicated concurrency pool separate from heavy artifact transcoding.
+- Disable optional Codex collaboration and feature tools in clean sandboxes (`-c agents.enabled=false` and `-c features.<name>=false`) and reject unexpected server-initiated RPC requests cleanly during multi-turn review sessions.
+- Upgrade verifiers before relays. The verifier accepts protocol v6–v9 relays; relays using `--review-tools` require protocol v9.
+
 ## [0.4.30] - 2026-12-16
 
 - Keep Antigravity streaming requests active while the verifier checks slow responses. Local SSE comments contain no model output.

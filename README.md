@@ -507,9 +507,9 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.30` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.31` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
-| **Daemon Wire Protocol** | `8` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Upgrade verifiers first. They accept v6 and v7 relays with their earlier summary rules. New relays require v8 before starting a model request. |
+| **Daemon Wire Protocol** | `9` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Upgrade verifiers first. They accept v6, v7, and v8 relays with their earlier summary rules. New relays require v9 before starting a model request. |
 
 Releases are tagged as `vX.Y.Z` on `main` and published under [GitHub Releases](https://github.com/cobuildwithus/noldor/releases).
 

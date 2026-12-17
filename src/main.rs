@@ -85,8 +85,8 @@ use noldor::{
         AgyPromptTooLong, CleanWorkspace, CommandRunOptions, PROMPT_STDIN_THRESHOLD,
         PiiAuditReport, PiiGuard, PiiMode, StagedCredentialSecret,
         build_agy_command_with_run_options, build_claude_command_with_run_options,
-        build_codex_command_with_run_options, gunzip_bounded, is_zstd_frame_magic,
-        validate_cli_model_arg, validate_extra_args,
+        build_codex_app_server_command, build_codex_command_with_run_options, gunzip_bounded,
+        is_zstd_frame_magic, validate_cli_model_arg, validate_extra_args,
     },
     summary::{
         AssuranceTier, LOCAL_AUDIT_ARCHIVE_VERSION, LocalAuditArchive, LocalAuditTurnEntry,
@@ -583,9 +583,17 @@ struct RunArgs {
     #[arg(
         long = "follow-up",
         value_name = "TEXT",
-        conflicts_with_all = ["allow_tools", "extra_args", "unsafe_extra_args"]
+        conflicts_with_all = ["allow_tools", "review_tools", "extra_args", "unsafe_extra_args"]
     )]
     follow_ups: Vec<String>,
+    /// Enable verifier-certified multi-turn review tools (`calculate` and `lookup`) in one
+    /// tool-free session for a `paper-review-v3:` task ID. Writes `review-tools.json` alongside
+    /// `summary.receipt.json`.
+    #[arg(
+        long = "review-tools",
+        conflicts_with_all = ["allow_tools", "follow_ups", "extra_args", "unsafe_extra_args"]
+    )]
+    review_tools: bool,
     /// Wall-clock limit for the provider CLI in seconds.
     #[arg(long)]
     timeout: Option<u64>,
@@ -6719,7 +6727,10 @@ fn taint_summary_conn(ctx: &RelayServerContext, conn_id: u64, reason: &str) {
 }
 
 async fn drain_pending_summary_finalizations(ctx: &RelayServerContext) {
-    if !ctx.summary_only {
+    // For multi-turn `paper-review-v3:` sessions, defer finalization until
+    // shutdown so predecessor transport connections complete close-time body
+    // auditing without racing `ExecReviewTool` or emitting partial summaries.
+    if !ctx.summary_only || ctx.daemon.is_review_session() {
         return;
     }
     loop {
@@ -8023,7 +8034,7 @@ async fn finalize_all_pending_summaries(ctx: &RelayServerContext) {
     // Fail closed if any turn audit is still in flight or an unassigned turn was aborted.
     taint_incomplete_summary_conns_on_shutdown(ctx, false);
 
-    let pending_conn_ids: Vec<u64> = {
+    let (mut pending_conn_ids, had_tainted_conn) = {
         let Ok(mut st) = ctx.finalize_state.lock() else {
             return;
         };
@@ -8031,14 +8042,41 @@ async fn finalize_all_pending_summaries(ctx: &RelayServerContext) {
             st.taint_all_pending_and_active();
             return;
         }
+        let tainted = !st.tainted_conns.is_empty();
         let mut ids: BTreeSet<u64> = st.local_audit_turns.keys().copied().collect();
         ids.extend(st.pending_conns.iter().copied());
         ids.extend(st.tainted_conns.iter().copied());
         // Never finalize any connection that still has an active unfinished turn.
         ids.retain(|cid| st.active_turns_by_conn.get(cid).copied().unwrap_or(0) == 0);
         st.pending_conns.clear();
-        ids.into_iter().collect()
+        (ids.into_iter().collect::<Vec<u64>>(), tainted)
     };
+    if ctx.daemon.is_review_session() {
+        if had_tainted_conn {
+            for cid in &pending_conn_ids {
+                retire_closed_summary_conn(ctx, *cid);
+            }
+            record_summary_error(
+                ctx,
+                "review session refused summary finalization because a connection was tainted",
+            );
+            return;
+        }
+        if pending_conn_ids.len() > 1 {
+            let terminal_cid = ctx
+                .daemon
+                .latest_primary_conn_id()
+                .await
+                .filter(|cid| pending_conn_ids.contains(cid))
+                .unwrap_or_else(|| *pending_conn_ids.last().unwrap());
+            for &cid in &pending_conn_ids {
+                if cid != terminal_cid {
+                    retire_closed_summary_conn(ctx, cid);
+                }
+            }
+            pending_conn_ids.retain(|&cid| cid == terminal_cid);
+        }
+    }
     for conn_id in pending_conn_ids {
         finalize_and_persist_summary_for_conn(ctx, conn_id).await;
     }
@@ -12618,6 +12656,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         prompt,
         prompt_file,
         follow_ups,
+        review_tools,
         timeout: timeout_secs,
         out_dir,
         verifier,
@@ -12666,7 +12705,21 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     }
     let prompt = read_run_prompt(provider, prompt, prompt_file)?;
     follow_up::validate(provider, &prompt, &follow_ups)?;
+    if review_tools {
+        anyhow::ensure!(
+            summary_only && commit_before_decrypt,
+            "--review-tools requires --summary-only and --commit-before-decrypt"
+        );
+        anyhow::ensure!(
+            noldor::review_tools::is_review_task(task_id.as_deref()),
+            "--review-tools requires a paper-review-v3:<checkId> --task-id"
+        );
+        if provider == RunProvider::Agy {
+            AgyPromptTooLong::check(prompt.len())?;
+        }
+    }
     let multi_turn = !follow_ups.is_empty();
+    let streaming_session = multi_turn || review_tools;
     let requested_turns = 1 + follow_ups.len();
     install_signal_handlers();
 
@@ -13114,7 +13167,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         reasoning_effort,
         allow_unsafe_extra_args: unsafe_extra_args,
     };
-    let initial_arg = (!multi_turn).then_some(prompt.as_str());
+    let initial_arg = (!streaming_session).then_some(prompt.as_str());
     let mut cmd = match provider {
         RunProvider::Claude => build_claude_command_with_run_options(
             &workspace,
@@ -13122,6 +13175,12 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
             model.as_deref(),
             initial_arg,
             &extra_args,
+            run_opts,
+        )?,
+        RunProvider::Codex if review_tools => build_codex_app_server_command(
+            &workspace,
+            &relay_base_url,
+            model.as_deref(),
             run_opts,
         )?,
         RunProvider::Codex => build_codex_command_with_run_options(
@@ -13150,10 +13209,10 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     // [R9-SC-H1] Pipe BOTH child stdout AND child stderr (never inherit raw stderr directly!) so
     // provider human renderers (e.g. Codex) cannot leak prompt or response text to terminal/CI
     // logs before privacy auditing completes cleanly.
-    if multi_turn {
+    if streaming_session && provider != RunProvider::Codex {
         follow_up::configure(&mut cmd, provider);
     }
-    let pipe_prompt = multi_turn || provider_prompt_requires_stdin(provider, &prompt);
+    let pipe_prompt = streaming_session || provider_prompt_requires_stdin(provider, &prompt);
     cmd.stdin(if pipe_prompt {
         Stdio::piped()
     } else {
@@ -13176,9 +13235,20 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         .and_then(|pid| libc::pid_t::try_from(pid).ok())
         .filter(|&pgid| pgid > 0);
 
-    let (conversation, stdin_writer) = if multi_turn {
+    let codex_app_cfg = (review_tools && provider == RunProvider::Codex).then(|| {
+        follow_up::CodexAppServerConfig {
+            model: model.clone(),
+            effort: reasoning_effort.map(|e| e.as_str().to_owned()),
+            workdir: workspace.workdir().display().to_string(),
+        }
+    });
+    let review_daemon = review_tools.then(|| daemon.clone());
+    let (conversation, review_conversation, stdin_writer) = if review_tools {
         let stdin = child.stdin.take().context("missing provider stdin")?;
-        (Some((stdin, prompt, follow_ups)), None)
+        (None, Some((stdin, prompt)), None)
+    } else if multi_turn {
+        let stdin = child.stdin.take().context("missing provider stdin")?;
+        (Some((stdin, prompt, follow_ups)), None, None)
     } else {
         let writer = child.stdin.take().map(|mut stdin| {
             tokio::spawn(async move {
@@ -13186,7 +13256,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
                 stdin.write_all(prompt.as_bytes()).await
             })
         });
-        (None, writer)
+        (None, None, writer)
     };
     let mut timed_out = false;
     let stop = async {
@@ -13208,7 +13278,71 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     let stdout_capture_task = stdout_capture.clone();
     let mut stdout_reader = tokio::spawn(async move {
         let mut answers = Zeroizing::new(Vec::new());
-        let status = if let Some((stdin, first, rest)) = conversation {
+        let mut executed_tools: Vec<follow_up::ExecutedReviewTool> = Vec::new();
+        let status = if let Some((stdin, first)) = review_conversation {
+            let mut out = stdout_pipe.take().expect("provider stdout is piped");
+            let daemon_for_tools = review_daemon.expect("review daemon initialized");
+            let res = follow_up::drive_review_tools(
+                provider,
+                &mut out,
+                stdin,
+                first,
+                codex_app_cfg,
+                move |call_seq| {
+                    let d = daemon_for_tools.clone();
+                    async move {
+                        let backoffs = [1u64, 2, 4];
+                        let mut attempt = 0usize;
+                        loop {
+                            match d.exec_review_tool(call_seq).await {
+                                Ok(r) => return Ok(r),
+                                Err(e) => {
+                                    let msg = format!("{e:#}");
+                                    let retryable = msg.contains("review_tool_busy")
+                                        || msg.contains("review_tool_unavailable");
+                                    if retryable && attempt < backoffs.len() {
+                                        tokio::time::sleep(Duration::from_secs(backoffs[attempt]))
+                                            .await;
+                                        attempt += 1;
+                                        continue;
+                                    }
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+            match res {
+                Ok((outputs, tools)) => {
+                    answers = outputs;
+                    executed_tools = tools;
+                    let mut capture = stdout_capture_task.lock().expect("stdout capture");
+                    capture.captured = answers.join("\n").into_bytes();
+                    capture.eof_reached = true;
+                    capture.status()
+                }
+                Err(e) => {
+                    let _ = tokio::io::copy(&mut out, &mut tokio::io::sink()).await;
+                    let raw = format!("{e:#}");
+                    let reason = if raw.contains("review_tool_limit_exceeded") {
+                        "verified review tool limit exceeded"
+                    } else if raw.contains("review_tool_busy") {
+                        "verified review tool service busy"
+                    } else if raw.contains("review_tool_unavailable") {
+                        "verified review tool unavailable"
+                    } else if raw.contains("review_tool_rejected") {
+                        "verified review tool rejected"
+                    } else {
+                        "verified review tool loop failed"
+                    };
+                    let mut capture = stdout_capture_task.lock().expect("stdout capture");
+                    capture.read_error = Some(reason.to_owned());
+                    capture.status()
+                }
+            }
+        } else if let Some((stdin, first, rest)) = conversation {
             let mut out = stdout_pipe.take().expect("provider stdout is piped");
             match follow_up::drive(provider, &mut out, stdin, first, rest).await {
                 Ok(outputs) => {
@@ -13236,7 +13370,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
             }
             ChildStreamCaptureStatus::complete()
         };
-        (status, answers)
+        (status, answers, executed_tools)
     });
 
     let mut stderr_pipe = child.stderr.take();
@@ -13279,9 +13413,11 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     let mut cli_stdout_error: Option<String> = None;
     let mut cli_stdout_incomplete = false;
     let mut answers = Zeroizing::new(Vec::new());
+    let mut executed_review_tools: Vec<follow_up::ExecutedReviewTool> = Vec::new();
     let mut stdout_capture_status = match timeout(Duration::from_secs(5), &mut stdout_reader).await {
-        Ok(Ok((status, outputs))) => {
+        Ok(Ok((status, outputs, tools))) => {
             answers = outputs;
+            executed_review_tools = tools;
             status
         }
         Ok(Err(join_err)) => {
@@ -13741,8 +13877,54 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
                     .as_ref()
                     .is_some_and(|r| r.receipts_verified == requested_turns)
             });
+    let review_tools_ok = if !review_tools {
+        true
+    } else if answers.len() == executed_review_tools.len() + 1
+        && exit_code == 0
+        && final_cli_output.is_some()
+        && summary_entries.len() == 1
+        && let Some(paths @ (_, summary_path, _, _)) = summary_entries.last()
+    {
+        let expected_steps: Vec<noldor::review_tools::CommittedReviewTool> = executed_review_tools
+            .iter()
+            .filter_map(|item| {
+                let call_json = if item.call.get("tool").and_then(serde_json::Value::as_str)
+                    == Some("invalid")
+                    && item.call.as_object().is_some_and(|m| m.len() == 1)
+                {
+                    r#"{"tool":"invalid"}"#.to_owned()
+                } else {
+                    let raw = serde_json::to_string(&item.call).ok()?;
+                    let parsed = noldor::review_tools::ReviewToolCall::parse(&raw)?;
+                    parsed.canonical_json()
+                };
+                Some(noldor::review_tools::CommittedReviewTool {
+                    call_json,
+                    output_sha384: hex::encode(noldor::tls13::sha384_bytes(item.output.as_bytes())),
+                })
+            })
+            .collect();
+        let expected_digest = noldor::review_tools::compute_review_tools_sha384(&expected_steps);
+        expected_steps.len() == executed_review_tools.len()
+            && read_verified_summary_receipt(summary_path)
+                .ok()
+                .and_then(|(_, bytes)| serde_json::from_slice::<SignedSummaryReceipt>(&bytes).ok())
+                .is_some_and(|signed| {
+                    noldor::summary::verify_summary_for_reveal(&signed, Some(&verifier_vk))
+                        .ok()
+                        .is_some_and(|verified| {
+                            verified.payload().review_tools_sha384.as_deref()
+                                == Some(expected_digest.as_str())
+                                && follow_up::check_review_archive(&verified, paths, &answers)
+                                    .is_ok()
+                        })
+                })
+    } else {
+        false
+    };
     let all_receipts_verified = produced_any
         && follow_up_ok
+        && review_tools_ok
         && !prompt_write_failed
         && !timed_out
         && rejection.is_none()
@@ -13809,7 +13991,12 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         );
     }
     let mut turn_outputs = Vec::new();
-    if multi_turn {
+    if review_tools && all_receipts_verified {
+        let tools_bytes = serde_json::to_vec(&executed_review_tools)
+            .context("serialize review-tools.json")?;
+        write_private_file_atomic(&out_dir.join("review-tools.json"), &tools_bytes)?;
+    }
+    if streaming_session {
         final_cli_output.zeroize();
         if all_receipts_verified {
             final_cli_output = answers.last().cloned();
@@ -13846,7 +14033,7 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
         anti_body_tamper_ok,
         cli_output: final_cli_output,
         turn_outputs,
-        cli_output_redacted: cli_output_redacted || (multi_turn && !all_receipts_verified),
+        cli_output_redacted: cli_output_redacted || (streaming_session && !all_receipts_verified),
         cli_output_incomplete: cli_stdout_incomplete,
         cli_output_error: cli_stdout_error,
     };
@@ -13938,6 +14125,16 @@ async fn run_session(mut args: RunArgs, summary_written: &mut bool) -> Result<()
     if !follow_up_ok {
         bail!("follow-up answers did not match one complete verified conversation");
     }
+    if !review_tools_ok {
+        bail!(
+            "verified review tool session failed validation{}",
+            summary
+                .cli_output_error
+                .as_deref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default()
+        );
+    }
     Ok(())
 }
 
@@ -14026,6 +14223,8 @@ struct SummaryReceiptVerifySummary {
     archive_turns_verified: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gemini_continuations: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_tools_sha384: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -14552,6 +14751,7 @@ fn cmd_verify(args: VerifyArgs) -> Result<()> {
             revealed_turns_verified: revealed_count,
             archive_turns_verified,
             gemini_continuations: p.gemini_continuations,
+            review_tools_sha384: p.review_tools_sha384.clone(),
         })
     } else {
         if tee_pin.is_some() {
@@ -16516,6 +16716,7 @@ mod tests {
             audio_request: None,
             prompt_inputs: None,
             gemini_continuations: None,
+            review_tools_sha384: None,
             tools_seen: Some(false),
             commit_before_decrypt: true,
             verifier_require_commit_before_decrypt: true,
@@ -18323,6 +18524,7 @@ mod tests {
                 audio_request: None,
                 prompt_inputs: None,
                 gemini_continuations: None,
+            review_tools_sha384: None,
                 tools_seen: Some(false),
                 commit_before_decrypt: true,
                 verifier_require_commit_before_decrypt: true,
@@ -19080,6 +19282,7 @@ mod tests {
                         audio_request: None,
                         prompt_inputs: None,
                         gemini_continuations: None,
+            review_tools_sha384: None,
                         tools_seen: Some(false),
                         commit_before_decrypt: true,
                         verifier_require_commit_before_decrypt: true,
@@ -19499,6 +19702,7 @@ mod tests {
                     audio_request: None,
                     prompt_inputs: None,
                     gemini_continuations: None,
+            review_tools_sha384: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,
@@ -19842,6 +20046,7 @@ mod tests {
                         audio_request: None,
                         prompt_inputs: None,
                         gemini_continuations: None,
+            review_tools_sha384: None,
                         tools_seen: Some(false),
                         commit_before_decrypt: true,
                         verifier_require_commit_before_decrypt: true,
@@ -20221,6 +20426,7 @@ mod tests {
                     audio_request: None,
                     prompt_inputs: None,
                     gemini_continuations: None,
+            review_tools_sha384: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,
@@ -20625,6 +20831,7 @@ mod tests {
                     audio_request: None,
                     prompt_inputs: None,
                     gemini_continuations: None,
+            review_tools_sha384: None,
                     tools_seen: Some(false),
                     commit_before_decrypt: true,
                     verifier_require_commit_before_decrypt: true,

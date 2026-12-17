@@ -84,9 +84,14 @@ def serve(path):
                 try:
                     with client.makefile("rb") as source:
                         result = calculate(source.read(1501))
-                    client.sendall(result)
+                    client.sendall(b"OK\n" + result)
                 except Exception:
-                    # No output means rejection. Never log the program or data.
+                    # Explicit rejection frame distinguishes invalid scripts from worker death.
+                    # Never log the program or data.
+                    try:
+                        client.sendall(b"ERR\n")
+                    except OSError:
+                        pass
                     continue
 
 
