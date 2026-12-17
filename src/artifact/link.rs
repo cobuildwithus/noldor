@@ -444,6 +444,7 @@ mod tests {
             child.stdin.take().unwrap().write_all(&input).await?;
             let result = child.wait_with_output().await?;
             ensure!(result.status.success(), "worker rejected");
+            conn.write_all(b"OK\n").await?;
             conn.write_all(&result.stdout).await?;
             conn.shutdown().await?;
             Ok::<_, anyhow::Error>(())

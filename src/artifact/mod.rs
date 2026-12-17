@@ -3,7 +3,7 @@
 //! Public artifacts have no API credentials and use no model-specific policy.
 
 pub mod codec;
-mod https;
+pub(crate) mod https;
 pub(crate) mod link;
 mod receipt;
 pub mod review;
@@ -35,6 +35,7 @@ pub struct Config {
     review_worker: Option<PathBuf>,
     slots: Semaphore,
     review_slots: Semaphore,
+    lookup_slots: Semaphore,
 }
 
 impl Config {
@@ -51,7 +52,22 @@ impl Config {
             // Numerical jobs fit in a few KiB and have their own worker queue.
             // A slow download or transcode should never block that queue.
             review_slots: Semaphore::new(4),
+            // Review archive lookups return <= 8 KiB JSON from westmarch.org and
+            // must not contend with heavy artifact transcodes or concurrent --jobs.
+            lookup_slots: Semaphore::new(32),
         }
+    }
+
+    pub(crate) fn review_worker(&self) -> Option<&std::path::Path> {
+        self.review_worker.as_deref()
+    }
+
+    pub(crate) fn review_slots(&self) -> &Semaphore {
+        &self.review_slots
+    }
+
+    pub(crate) fn lookup_slots(&self) -> &Semaphore {
+        &self.lookup_slots
     }
 }
 

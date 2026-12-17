@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use super::{Busy, Unavailable};
 use crate::http::{HttpResponseStreamTracker, validate_request_target};
 
-pub(super) async fn get<S: AsyncRead + AsyncWrite + Send + Unpin>(
+pub(crate) async fn get<S: AsyncRead + AsyncWrite + Send + Unpin>(
     stream: S,
     host: &str,
     target: &str,

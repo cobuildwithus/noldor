@@ -29,7 +29,7 @@ class MathTest(unittest.TestCase):
                     self.assertIsNone(process.poll())
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.05)
-                for script, expected in [(b"print(1/0)", b""), (b"print(mean([7,11]))", b"[9.0]")]:
+                for script, expected in [(b"print(1/0)", b"ERR\n"), (b"print(mean([7,11]))", b"OK\n[9.0]")]:
                     with socket.socket(socket.AF_UNIX) as client:
                         client.settimeout(5)
                         client.connect(path)
