@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.32] - 2026-12-17
+
+- Accept live Claude Code and Codex 0.177+ Turn-1 harness envelopes in `paper-review-v3:` sessions: allow Claude Code's fixed scrubbed account privacy notice (`<system-reminder>`) and trailing `# Environment` `role: "system"` item, and allow Codex 0.177+'s structured `<filesystem>` XML and harness provenance metadata strictly on the optional leading `<environment_context>` item.
+
 ## [0.4.31] - 2026-12-17
 
 - Add single-session verified paper-review tools (`--review-tools`, `paper-review-v3:`, protocol v9). The verifier executes bounded Python calculations (`calculate`) and Westmarch archive searches (`lookup`) inside one multi-turn session, enforces exact turn-to-turn prompt and DOI allowlist binding across HTTP and WebSocket reconnects, signs the canonical `review_tools_sha384` commitment in `NoldorSummaryReceipt`, and writes `review-tools.json` alongside the summary receipt.
