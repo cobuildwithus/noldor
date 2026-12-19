@@ -2774,12 +2774,28 @@ impl<'a> RequestPair<'a> {
             }
             _ => return TranscriptComparison::default(),
         };
-        let prefix = !prev.is_empty()
-            && curr.len() > prev.len()
-            && prev.iter().zip(curr.iter()).all(|(p, c)| {
+        let items_match = |a: &[Value], b: &[Value]| {
+            a.iter().zip(b.iter()).all(|(p, c)| {
                 canonicalize_json_value(&normalize_transcript_item(p, field))
                     == canonicalize_json_value(&normalize_transcript_item(c, field))
-            });
+            })
+        };
+        let (prefix, matched_prev_len) =
+            if !prev.is_empty() && curr.len() > prev.len() && items_match(&prev, &curr) {
+                (true, prev.len())
+            } else if self.allow_nudge
+                && field == "messages"
+                && prev.len() >= 2
+                && curr.len() >= prev.len()
+                && prev
+                    .last()
+                    .is_some_and(is_ephemeral_anthropic_harness_system_nudge)
+                && items_match(&prev[..prev.len() - 1], &curr[..prev.len() - 1])
+            {
+                (true, prev.len() - 1)
+            } else {
+                (false, prev.len())
+            };
         let cwd = if self.allow_nudge && field == "messages" {
             extract_latest_attested_primary_cwd(&prev)
         } else {
@@ -2798,8 +2814,8 @@ impl<'a> RequestPair<'a> {
                 preview,
                 framing,
                 field,
-                &prev,
-                &curr[prev.len().min(curr.len())..],
+                &prev[..matched_prev_len],
+                &curr[matched_prev_len.min(curr.len())..],
                 replay,
                 self.allow_nudge,
                 cwd.as_deref(),
@@ -8069,6 +8085,12 @@ const BENIGN_ANTHROPIC_HARNESS_SYSTEM_NUDGES: &[&str] = &[
     "The user hasn't heard from you in a while — say in a few words what you're doing, then continue.",
 ];
 
+/// Exact verbatim ephemeral trailing `role: "system"` slow-command guidance injected by Claude
+/// Code (`2.1.352+`) after tool results. Unlike silence nudges (which persist in `messages[]`),
+/// Claude Code removes this trailing reminder before appending the next assistant turn and
+/// re-appends it at the new tail.
+const ANTHROPIC_HARNESS_SLOW_COMMAND_NUDGE: &str = "If your next command runs slow tests, builds or scripts, keep every check and avoid unnecessary waiting. Run steps at the same time when they don't depend on each other. Don't run other commands while you measure performance. Wait for the result you need instead of waiting for a fixed time. Don't run commands in a way that could overload the computer, damage the user's project, or make the results less reliable. Anything that needs the user's authorization still needs it. If they asked you to keep working, keep working.";
+
 /// Exact header of Claude Code (`2.1.345`) Turn 1 initial environment system message in
 /// Anthropic `messages[]`.
 const ANTHROPIC_HARNESS_ENV_HEADER: &str = "# Environment\n";
@@ -8281,6 +8303,7 @@ fn extract_anthropic_harness_system_item_text(
 struct ParsedAnthropicHarnessSystemUpdate<'a> {
     cwd_update: Option<(&'a str, &'a str)>,
     has_nudge: bool,
+    has_slow_command_nudge: bool,
     edited_file_paths: [&'a str; MAX_ANTHROPIC_HARNESS_EDITED_FILE_NOTES],
     edited_file_count: usize,
     mcp_disconnected_servers: [&'a str; MAX_ANTHROPIC_HARNESS_MCP_DISCONNECT_SERVERS],
@@ -8288,6 +8311,10 @@ struct ParsedAnthropicHarnessSystemUpdate<'a> {
 }
 
 impl<'a> ParsedAnthropicHarnessSystemUpdate<'a> {
+    fn has_any_nudge(&self) -> bool {
+        self.has_nudge || self.has_slow_command_nudge
+    }
+
     fn edited_files(&self) -> &[&'a str] {
         &self.edited_file_paths[..self.edited_file_count]
     }
@@ -8295,6 +8322,23 @@ impl<'a> ParsedAnthropicHarnessSystemUpdate<'a> {
     fn mcp_disconnected_servers(&self) -> &[&'a str] {
         &self.mcp_disconnected_servers[..self.mcp_disconnected_count]
     }
+}
+
+/// Returns `true` iff `item` is strictly Claude Code `2.1.352+`'s pure ephemeral trailing
+/// slow-command system reminder ([`ANTHROPIC_HARNESS_SLOW_COMMAND_NUDGE`] only, with no silence
+/// nudge, `# Environment update` cwd transition, `edited_text_file` note, or MCP disconnect).
+fn is_ephemeral_anthropic_harness_system_nudge(item: &Value) -> bool {
+    let Some(text) = extract_anthropic_harness_system_item_text(item, false) else {
+        return false;
+    };
+    let Some(parsed) = parse_anthropic_harness_system_update_parts(text) else {
+        return false;
+    };
+    parsed.has_slow_command_nudge
+        && !parsed.has_nudge
+        && parsed.cwd_update.is_none()
+        && parsed.edited_file_count == 0
+        && parsed.mcp_disconnected_count == 0
 }
 
 /// Parses a Claude Code mid-session `role: "system"` update text into its allowlisted segments
@@ -8314,6 +8358,7 @@ fn parse_anthropic_harness_system_update_parts(
 ) -> Option<ParsedAnthropicHarnessSystemUpdate<'_>> {
     let mut cwd_update: Option<(&str, &str)> = None;
     let mut has_nudge = false;
+    let mut has_slow_command_nudge = false;
     let mut edited_file_paths: [&str; MAX_ANTHROPIC_HARNESS_EDITED_FILE_NOTES] =
         [""; MAX_ANTHROPIC_HARNESS_EDITED_FILE_NOTES];
     let mut edited_file_count = 0usize;
@@ -8327,6 +8372,11 @@ fn parse_anthropic_harness_system_update_parts(
                 return None;
             }
             has_nudge = true;
+        } else if part == ANTHROPIC_HARNESS_SLOW_COMMAND_NUDGE {
+            if has_slow_command_nudge {
+                return None;
+            }
+            has_slow_command_nudge = true;
         } else if let Some(pair) = parse_anthropic_harness_cwd_update(part) {
             if cwd_update.is_some() {
                 return None;
@@ -8364,11 +8414,13 @@ fn parse_anthropic_harness_system_update_parts(
     }
     (cwd_update.is_some()
         || has_nudge
+        || has_slow_command_nudge
         || edited_file_count > 0
         || mcp_disconnected_count > 0)
         .then_some(ParsedAnthropicHarnessSystemUpdate {
             cwd_update,
             has_nudge,
+            has_slow_command_nudge,
             edited_file_paths,
             edited_file_count,
             mcp_disconnected_servers,
@@ -9850,7 +9902,7 @@ fn is_allowed_anthropic_harness_system_update(
         }
     }
     let Some((new_path, old_path)) = parsed.cwd_update else {
-        return parsed.has_nudge
+        return parsed.has_any_nudge()
             || parsed.edited_file_count > 0
             || parsed.mcp_disconnected_count > 0;
     };
@@ -11761,6 +11813,7 @@ struct TurnContinuityAnchor {
     effective_canonical_model_sha384: Option<[u8; 48]>,
     transcript_field: Option<&'static str>,
     prefix_hash_sha384: [u8; 48],
+    ephemeral_tail_prefix_hash_sha384: Option<[u8; 48]>,
     item_count: usize,
     is_delta_anchor: bool,
     expected_assistant_text_sha384: Option<[u8; 48]>,
@@ -11982,9 +12035,11 @@ impl TurnContinuityAnchor {
             extract_effective_canonical_model_from_value(host, target, req_val)
                 .as_deref()
                 .map(hash_canonical_model_sha384);
+        let is_anth_messages_endpoint = is_anthropic_messages_endpoint(req_val, host, target);
         let (
             transcript_field,
             prefix_hash_sha384,
+            ephemeral_tail_prefix_hash_sha384,
             item_count,
             prev_primary_cwd,
             prev_messages_for_paths,
@@ -11993,15 +12048,47 @@ impl TurnContinuityAnchor {
                 let prev_primary_cwd = (field == "messages")
                     .then(|| extract_latest_attested_primary_cwd(&items))
                     .flatten();
-                let prefix_hash = match prefix {
-                    Some((count, digest)) => fold_transcript_suffix(digest, &items[count..], field),
-                    None => compute_transcript_prefix_hash_sha384(&items, field),
-                };
                 let len = items.len();
+                let has_ephemeral_tail = is_anth_messages_endpoint
+                    && field == "messages"
+                    && len >= 2
+                    && items
+                        .last()
+                        .is_some_and(is_ephemeral_anthropic_harness_system_nudge);
+                let (prefix_hash, ephemeral_tail_hash) = if has_ephemeral_tail {
+                    let without_last = match prefix {
+                        Some((count, digest)) if count <= len - 1 => {
+                            fold_transcript_suffix(digest, &items[count..len - 1], field)
+                        }
+                        _ => compute_transcript_prefix_hash_sha384(&items[..len - 1], field),
+                    };
+                    let full = fold_transcript_suffix(without_last, &items[len - 1..], field);
+                    (full, Some(without_last))
+                } else {
+                    let full = match prefix {
+                        Some((count, digest)) => fold_transcript_suffix(digest, &items[count..], field),
+                        None => compute_transcript_prefix_hash_sha384(&items, field),
+                    };
+                    (full, None)
+                };
                 let prev_messages = (field == "messages").then_some(items);
-                (Some(field), prefix_hash, len, prev_primary_cwd, prev_messages)
+                (
+                    Some(field),
+                    prefix_hash,
+                    ephemeral_tail_hash,
+                    len,
+                    prev_primary_cwd,
+                    prev_messages,
+                )
             }
-            SingleTranscript::None => (None, sha384_bytes(PREFIX_CHAIN_SEED_DOMAIN), 0, None, None),
+            SingleTranscript::None => (
+                None,
+                sha384_bytes(PREFIX_CHAIN_SEED_DOMAIN),
+                None,
+                0,
+                None,
+                None,
+            ),
             SingleTranscript::Ambiguous => return None,
         };
 
@@ -12054,7 +12141,6 @@ impl TurnContinuityAnchor {
             hash_thought_text_sha384(thought_meta.thought_text.trim());
         let expected_anthropic_thinking_sha384 =
             hash_anthropic_thinking_sha384(&anthropic_thinking);
-        let is_anth_messages_endpoint = is_anthropic_messages_endpoint(req_val, host, target);
         let anthropic_tool_defaults_mask = if is_anth_messages_endpoint {
             extract_anthropic_verified_tool_defaults_mask(req_val)
         } else {
@@ -12136,6 +12222,7 @@ impl TurnContinuityAnchor {
             effective_canonical_model_sha384,
             transcript_field,
             prefix_hash_sha384,
+            ephemeral_tail_prefix_hash_sha384,
             item_count,
             is_delta_anchor,
             expected_assistant_text_sha384,
@@ -12291,15 +12378,46 @@ impl TurnContinuityAnchor {
                 if self.transcript_field != Some(cf) {
                     return Err("prefix_hash_mismatch");
                 }
-                if self.item_count == 0 || ca.len() <= self.item_count {
+                if self.item_count == 0 {
                     return Err("prefix_hash_mismatch");
                 }
-                let actual_prefix_hash =
-                    compute_transcript_prefix_hash_sha384(&ca[..self.item_count], cf);
-                if !bool::from(actual_prefix_hash.ct_eq(&self.prefix_hash_sha384)) {
+                let (matched_prefix_len, matched_prefix_hash) = if ca.len() > self.item_count {
+                    let full_hash =
+                        compute_transcript_prefix_hash_sha384(&ca[..self.item_count], cf);
+                    if bool::from(full_hash.ct_eq(&self.prefix_hash_sha384)) {
+                        (self.item_count, full_hash)
+                    } else if allow_anthropic_harness_nudge
+                        && cf == "messages"
+                        && self.item_count >= 2
+                        && let Some(alt_expected) = self.ephemeral_tail_prefix_hash_sha384
+                    {
+                        let alt_len = self.item_count - 1;
+                        let alt_hash = compute_transcript_prefix_hash_sha384(&ca[..alt_len], cf);
+                        if bool::from(alt_hash.ct_eq(&alt_expected)) {
+                            (alt_len, alt_hash)
+                        } else {
+                            return Err("prefix_hash_mismatch");
+                        }
+                    } else {
+                        return Err("prefix_hash_mismatch");
+                    }
+                } else if allow_anthropic_harness_nudge
+                    && cf == "messages"
+                    && self.item_count >= 2
+                    && ca.len() == self.item_count
+                    && let Some(alt_expected) = self.ephemeral_tail_prefix_hash_sha384
+                {
+                    let alt_len = self.item_count - 1;
+                    let alt_hash = compute_transcript_prefix_hash_sha384(&ca[..alt_len], cf);
+                    if bool::from(alt_hash.ct_eq(&alt_expected)) {
+                        (alt_len, alt_hash)
+                    } else {
+                        return Err("prefix_hash_mismatch");
+                    }
+                } else {
                     return Err("prefix_hash_mismatch");
-                }
-                request.prefix = Some((self.item_count, actual_prefix_hash));
+                };
+                request.prefix = Some((matched_prefix_len, matched_prefix_hash));
                 let tool_defaults_mask = if allow_anthropic_harness_nudge {
                     self.anthropic_tool_defaults_mask
                 } else {
@@ -12323,7 +12441,7 @@ impl TurnContinuityAnchor {
                 };
                 if !self.anthropic_replay.matches(
                     cf,
-                    &ca[self.item_count..],
+                    &ca[matched_prefix_len..],
                     allow_anthropic_harness_nudge,
                     expected_bash_cwd_updates,
                     attested_file_path_hashes,
@@ -12333,7 +12451,7 @@ impl TurnContinuityAnchor {
                     return Err("assistant_turn_mismatch");
                 }
                 let Some(actual) = inspect_new_request_items_with_cwd_updates(
-                    &ca[self.item_count..],
+                    &ca[matched_prefix_len..],
                     cf,
                     allow_anthropic_harness_nudge,
                     expected_bash_cwd_updates,
@@ -12341,7 +12459,7 @@ impl TurnContinuityAnchor {
                     attested_mcp_server_hashes,
                 ) else {
                     return Err(
-                        if ca[self.item_count..]
+                        if ca[matched_prefix_len..]
                             .iter()
                             .any(crate::policy::has_gemini_result)
                         {
@@ -78464,6 +78582,188 @@ Content-Length: 2\r\n\r\n";
             parse_anthropic_harness_system_update_parts(&make_mcp_disconnect(&seventeen_refs))
                 .is_none(),
             "17 distinct servers MUST reject"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_claude_code_21352_ephemeral_slow_command_nudge_continuity() -> Result<()> {
+        let slow_cmd_nudge = ANTHROPIC_HARNESS_SLOW_COMMAND_NUDGE;
+        let silence_nudge = BENIGN_ANTHROPIC_HARNESS_SYSTEM_NUDGES[0];
+
+        // Simultaneous distinct allowlisted nudges parse cleanly, while duplicate copies reject.
+        assert!(
+            parse_anthropic_harness_system_update_parts(&format!(
+                "{silence_nudge}\n\n{slow_cmd_nudge}"
+            ))
+            .is_some()
+        );
+        assert!(
+            parse_anthropic_harness_system_update_parts(&format!(
+                "{slow_cmd_nudge}\n\n{slow_cmd_nudge}"
+            ))
+            .is_none()
+        );
+
+        let req1 = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "user", "content": "Check files" },
+                { "role": "system", "content": "# Environment\n - Primary working directory: /tmp/work" }
+            ]
+        });
+        let resp1 = serde_json::to_vec(&serde_json::json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "Bash",
+                "input": { "command": "ls" }
+            }],
+            "stop_reason": "tool_use"
+        }))?;
+        let anchor1 = TurnContinuityAnchor::from_turn_with_opts(
+            &req1,
+            Some("api.anthropic.com"),
+            Some("/v1/messages?beta=true"),
+            &resp1,
+            "",
+            ResponseBodyFraming::Json,
+            ResponseIdSource::ExtractFromBody,
+            false,
+            false,
+            &[],
+            &[],
+        )
+        .expect("Turn 1 anchor");
+
+        // Turn 2: appends assistant + tool_result + ephemeral slow-command system reminder.
+        let req2 = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "user", "content": "Check files" },
+                { "role": "system", "content": "# Environment\n - Primary working directory: /tmp/work" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": { "command": "ls" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": "a.txt" }] },
+                { "role": "system", "content": slow_cmd_nudge }
+            ]
+        });
+        assert!(
+            anchor1
+                .check_continuation(
+                    &req2,
+                    Some("api.anthropic.com"),
+                    Some("/v1/messages?beta=true"),
+                    false,
+                )
+                .is_ok(),
+            "Turn 2 with Claude Code 2.1.352 slow-command system nudge MUST verify"
+        );
+        assert!(
+            primary_request_extends_previous_with_endpoint_and_framing(
+                &serde_json::to_vec(&req1)?,
+                &serde_json::to_vec(&req2)?,
+                Some(&resp1),
+                "",
+                ResponseBodyFraming::Json,
+                Some("api.anthropic.com"),
+                Some("/v1/messages?beta=true"),
+                Some("/v1/messages?beta=true"),
+                Some(&anchor1.anthropic_replay),
+            ),
+            "retained-body Turn 1 -> 2 MUST accept slow-command system nudge"
+        );
+
+        let resp2 = serde_json::to_vec(&serde_json::json!({
+            "id": "msg_2",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_2",
+                "name": "Read",
+                "input": { "file_path": "/tmp/work/a.txt" }
+            }],
+            "stop_reason": "tool_use"
+        }))?;
+        let anchor2 = TurnContinuityAnchor::from_turn_with_opts(
+            &req2,
+            Some("api.anthropic.com"),
+            Some("/v1/messages?beta=true"),
+            &resp2,
+            "",
+            ResponseBodyFraming::Json,
+            ResponseIdSource::ExtractFromBody,
+            false,
+            false,
+            &[],
+            &[],
+        )
+        .expect("Turn 2 anchor");
+        assert!(anchor2.ephemeral_tail_prefix_hash_sha384.is_some());
+
+        // Turn 3: Claude Code removes Turn 2's ephemeral trailing system reminder at index 4,
+        // appends Turn 2's assistant + tool_result, and re-appends the reminder at index 6.
+        let req3 = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "user", "content": "Check files" },
+                { "role": "system", "content": "# Environment\n - Primary working directory: /tmp/work" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": { "command": "ls" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": "a.txt" }] },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_2", "name": "Read", "input": { "file_path": "/tmp/work/a.txt" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_2", "content": "hello" }] },
+                { "role": "system", "content": slow_cmd_nudge }
+            ]
+        });
+        assert!(
+            anchor2
+                .check_continuation(
+                    &req3,
+                    Some("api.anthropic.com"),
+                    Some("/v1/messages?beta=true"),
+                    false,
+                )
+                .is_ok(),
+            "Turn 3 after removing ephemeral trailing slow-command nudge MUST verify"
+        );
+        assert!(
+            primary_request_extends_previous_with_endpoint_and_framing(
+                &serde_json::to_vec(&req2)?,
+                &serde_json::to_vec(&req3)?,
+                Some(&resp2),
+                "",
+                ResponseBodyFraming::Json,
+                Some("api.anthropic.com"),
+                Some("/v1/messages?beta=true"),
+                Some("/v1/messages?beta=true"),
+                Some(&anchor2.anthropic_replay),
+            ),
+            "retained-body Turn 2 -> 3 MUST verify when ephemeral trailing nudge is removed"
+        );
+
+        // Negative security check: dropping a non-allowlisted trailing system message (such as
+        // Turn 1's `# Environment` message) MUST fail closed!
+        assert!(anchor1.ephemeral_tail_prefix_hash_sha384.is_none());
+        let mut req2_dropped_env = req2.clone();
+        req2_dropped_env["messages"].as_array_mut().unwrap().remove(1);
+        assert_eq!(
+            anchor1.check_continuation(
+                &req2_dropped_env,
+                Some("api.anthropic.com"),
+                Some("/v1/messages?beta=true"),
+                false,
+            ),
+            Err("prefix_hash_mismatch"),
+            "Dropping non-ephemeral trailing system message MUST be rejected"
         );
 
         Ok(())

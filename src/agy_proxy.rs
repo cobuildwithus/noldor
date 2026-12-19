@@ -154,12 +154,19 @@ const PII_ERRORS_OVERFLOW_MARKER: &str = "direct_control_plane_pii_errors_trunca
 /// `userinfo` / `tokeninfo` GET endpoints (never blind TLS passthrough, blocking Drive/Gmail/etc.).
 const INSPECTED_OAUTH_HOST: &str = "www.googleapis.com";
 
-/// Strict allowlist of dedicated Google OAuth/Account auth endpoints permitted for direct
+/// Dedicated Google OAuth2 token-exchange/revocation/cert origin terminated locally so clients
+/// sending TLS 1.3 GREASE ECH (`0xfe0d`, e.g. `agy 1.6.1+`) complete token refresh cleanly while
+/// `noldor` enforces strict SNI, `Host`, and OAuth2 path allowlisting before opening a fresh
+/// non-ECH verified upstream `rustls` TLS connection to `oauth2.googleapis.com:443`.
+const INSPECTED_OAUTH_TOKEN_HOST: &str = "oauth2.googleapis.com";
+
+/// Maximum HTTP/1.1 request body size allowed on `POST /token` / `POST /revoke` to
+/// `oauth2.googleapis.com` (16 KiB).
+const MAX_OAUTH_TOKEN_REQUEST_BODY_BYTES: usize = 16 * 1024;
+
+/// Strict allowlist of dedicated Google Account auth endpoints permitted for direct
 /// port-443 TLS passthrough (subject to TLS `ClientHello` SNI == `CONNECT` host verification).
-const ALLOWED_PASSTHROUGH_HOSTS: &[&str] = &[
-    "oauth2.googleapis.com",
-    "accounts.google.com",
-];
+const ALLOWED_PASSTHROUGH_HOSTS: &[&str] = &["accounts.google.com"];
 
 /// Candidate host OS system root CA bundle paths.
 #[cfg(target_os = "macos")]
@@ -353,6 +360,10 @@ impl AgyLoopbackProxy {
             let tls_acceptor = build_tls_acceptor(pki.leaf_cert_der, pki.leaf_key_der)?;
             let oauth_tls_acceptor =
                 build_tls_acceptor(pki.oauth_leaf_cert_der, pki.oauth_leaf_key_der)?;
+            let oauth2_token_tls_acceptor = build_tls_acceptor(
+                pki.oauth2_token_leaf_cert_der,
+                pki.oauth2_token_leaf_key_der,
+            )?;
             let upstream_tls_connector = build_upstream_tls_connector(&system_ca_pem)?;
 
             let state = ProxyState {
@@ -360,6 +371,7 @@ impl AgyLoopbackProxy {
                 relay_addr,
                 tls_acceptor,
                 oauth_tls_acceptor,
+                oauth2_token_tls_acceptor,
                 upstream_tls_connector,
                 pii_guard,
                 pii_errors,
@@ -750,6 +762,8 @@ struct EphemeralCertMaterial {
     leaf_key_der: PrivateKeyDer<'static>,
     oauth_leaf_cert_der: CertificateDer<'static>,
     oauth_leaf_key_der: PrivateKeyDer<'static>,
+    oauth2_token_leaf_cert_der: CertificateDer<'static>,
+    oauth2_token_leaf_key_der: PrivateKeyDer<'static>,
 }
 
 fn generate_ephemeral_pki(target_host: &str) -> Result<EphemeralCertMaterial> {
@@ -825,8 +839,10 @@ fn generate_ephemeral_pki(target_host: &str) -> Result<EphemeralCertMaterial> {
 
     let (leaf_cert_der, leaf_key_der) = sign_leaf(target_host)?;
     let (oauth_leaf_cert_der, oauth_leaf_key_der) = sign_leaf(INSPECTED_OAUTH_HOST)?;
+    let (oauth2_token_leaf_cert_der, oauth2_token_leaf_key_der) =
+        sign_leaf(INSPECTED_OAUTH_TOKEN_HOST)?;
 
-    // Drop the CA issuer (and its private key) immediately after signing the two leaf certs.
+    // Drop the CA issuer (and its private key) immediately after signing the leaf certs.
     drop(ca_issuer);
 
     Ok(EphemeralCertMaterial {
@@ -835,6 +851,8 @@ fn generate_ephemeral_pki(target_host: &str) -> Result<EphemeralCertMaterial> {
         leaf_key_der,
         oauth_leaf_cert_der,
         oauth_leaf_key_der,
+        oauth2_token_leaf_cert_der,
+        oauth2_token_leaf_key_der,
     })
 }
 
@@ -1775,6 +1793,7 @@ struct ProxyState {
     relay_addr: SocketAddr,
     tls_acceptor: TlsAcceptor,
     oauth_tls_acceptor: TlsAcceptor,
+    oauth2_token_tls_acceptor: TlsAcceptor,
     upstream_tls_connector: TlsConnector,
     pii_guard: Arc<PiiGuard>,
     pii_errors: Option<Arc<Mutex<Vec<String>>>>,
@@ -2096,6 +2115,44 @@ async fn handle_client(
         }
 
         handle_oauth_tls_connection(tls_client, peer_addr, state, &mut shutdown_rx).await?;
+        return Ok(());
+    }
+
+    // Route 1c: Inspected OAuth2 token-service route for `oauth2.googleapis.com:443`.
+    // Terminates local 127.0.0.1 TLS (accepting modern Go/BoringSSL GREASE ECH `0xfe0d` cleanly)
+    // and enforces strict SNI, `Host`, and OAuth2 token/cert path allowlisting before opening a
+    // fresh verified upstream `rustls` TLS connection strictly to `oauth2.googleapis.com:443`.
+    if !req.is_ip_literal
+        && req.port == 443
+        && req.host.eq_ignore_ascii_case(INSPECTED_OAUTH_TOKEN_HOST)
+    {
+        write_http_response(&mut client_tcp, b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .context("write 200 Connection Established for inspected OAuth2 token host")?;
+
+        let client_stream = PrefixedStream::new(leftover, client_tcp);
+        let Some(mut tls_client) = accept_tls_with_shutdown(
+            &state.oauth2_token_tls_acceptor,
+            client_stream,
+            &mut shutdown_rx,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if let Some(sni) = tls_client.get_ref().1.server_name()
+            && !sni.eq_ignore_ascii_case(INSPECTED_OAUTH_TOKEN_HOST)
+        {
+            warn!(
+                %peer_addr,
+                host = INSPECTED_OAUTH_TOKEN_HOST,
+                "blocked inspected OAuth2 token TLS stream: ClientHello SNI mismatch"
+            );
+            let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+            return Ok(());
+        }
+
+        handle_oauth2_token_tls_connection(tls_client, peer_addr, state, &mut shutdown_rx).await?;
         return Ok(());
     }
 
@@ -3557,6 +3614,319 @@ where
     Ok(())
 }
 
+/// Returns the fixed static path label if `(method, target)` matches one of the strictly
+/// allowlisted OAuth2 token-exchange / revocation / cert endpoints on `oauth2.googleapis.com`.
+fn allowed_oauth2_token_path_label(method: &str, target: &str) -> Option<&'static str> {
+    if target.contains('#') {
+        return None;
+    }
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    if !is_canonical_rpc_path(path) {
+        return None;
+    }
+    match (method, path) {
+        ("POST", "/token") => Some("/token"),
+        ("POST", "/o/oauth2/token") => Some("/o/oauth2/token"),
+        ("POST", "/revoke") => Some("/revoke"),
+        ("GET", "/tokeninfo") => Some("/tokeninfo"),
+        ("GET", "/v1/certs") => Some("/v1/certs"),
+        ("GET", "/v3/certs") => Some("/v3/certs"),
+        _ => None,
+    }
+}
+
+fn inspect_oauth2_token_request_head_policy(
+    head: &ProxyRequestHead<'_>,
+) -> std::result::Result<&'static str, (&'static str, &'static str)> {
+    let allowed_path_label = allowed_oauth2_token_path_label(head.parsed.method, head.parsed.target);
+    let safe_path_label = allowed_path_label.unwrap_or(REJECTED_OAUTH_PATH_LOG_LABEL);
+    if !matches!(head.parsed.method, "GET" | "POST") {
+        return Err(("disallowed_method", safe_path_label));
+    }
+    if head.parsed.is_chunked {
+        return Err(("disallowed_chunked_body", safe_path_label));
+    }
+    if head.parsed.method == "GET" && head.parsed.content_length.is_some_and(|cl| cl > 0) {
+        return Err(("disallowed_request_body", safe_path_label));
+    }
+    if head
+        .parsed
+        .content_length
+        .is_some_and(|cl| cl > MAX_OAUTH_TOKEN_REQUEST_BODY_BYTES)
+    {
+        return Err(("request_body_too_large", safe_path_label));
+    }
+    if head.has_header("upgrade") {
+        return Err(("disallowed_upgrade", safe_path_label));
+    }
+    if !head.host_matches(INSPECTED_OAUTH_TOKEN_HOST) {
+        return Err(("disallowed_host", safe_path_label));
+    }
+    let Some(path_label) = allowed_path_label else {
+        return Err(("disallowed_path", REJECTED_OAUTH_PATH_LOG_LABEL));
+    };
+    Ok(path_label)
+}
+
+/// Inspected TLS HTTP/1.1 handler for `CONNECT oauth2.googleapis.com:443`.
+/// Terminates local TLS (accepting modern Go/BoringSSL GREASE ECH `0xfe0d`), enforces strict
+/// `Host: oauth2.googleapis.com` and OAuth2 token/cert endpoint allowlisting, and forwards over a
+/// fresh verified non-ECH `rustls` upstream TLS connection to `oauth2.googleapis.com:443`.
+async fn handle_oauth2_token_tls_connection<S>(
+    mut tls_client: tokio_rustls::server::TlsStream<S>,
+    peer_addr: SocketAddr,
+    state: Arc<ProxyState>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut partial_head = Zeroizing::new(Vec::with_capacity(MAX_CONNECT_HEADER_BYTES));
+
+    loop {
+        partial_head.zeroize();
+        partial_head.clear();
+        let head_res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => {
+                if !partial_head.is_empty() {
+                    let _ = record_credential_head(&state, &partial_head, false);
+                    partial_head.zeroize();
+                    partial_head.clear();
+                }
+                let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                break;
+            }
+            res = read_http_head_into_with_timeout(
+                &mut tls_client,
+                &mut partial_head,
+                Some(state.route1_idle_read_timeout),
+            ) => res,
+        };
+
+        match head_res {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => {
+                if !partial_head.is_empty() || matches!(err, HttpRequestReadError::Malformed(_)) {
+                    let _ = record_credential_head(&state, &partial_head, false);
+                }
+                partial_head.zeroize();
+                partial_head.clear();
+                match err {
+                    HttpRequestReadError::IdleTimeout => {
+                        let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                    }
+                    HttpRequestReadError::ExpectationFailed => {
+                        write_tls_error_and_close(&mut tls_client, HttpError::ExpectationFailed)
+                            .await;
+                    }
+                    HttpRequestReadError::Io(ref io_err) if is_benign_disconnect(io_err) => {}
+                    _ => {
+                        warn!(
+                            %peer_addr,
+                            host = INSPECTED_OAUTH_TOKEN_HOST,
+                            reason = err.reason_code(),
+                            "AGY loopback proxy rejected malformed HTTP/1.1 request on inspected OAuth2 token stream"
+                        );
+                        write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
+                    }
+                }
+                break;
+            }
+        }
+
+        let raw_head_only = Zeroizing::new(std::mem::take(&mut *partial_head));
+        if record_credential_head(&state, &raw_head_only, false).is_err() {
+            warn!(
+                %peer_addr,
+                host = INSPECTED_OAUTH_TOKEN_HOST,
+                reason = "credential_head_record_failed",
+                "AGY loopback proxy rejected inspected OAuth2 token request: credential capture failed (fail-closed 403)"
+            );
+            drop(raw_head_only);
+            write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+            break;
+        }
+
+        let parsed = match parse_request_head_for_read(&raw_head_only) {
+            Ok(p) => p,
+            Err(HttpRequestReadError::ExpectationFailed) => {
+                write_tls_error_and_close(&mut tls_client, HttpError::ExpectationFailed).await;
+                break;
+            }
+            Err(err) => {
+                warn!(
+                    %peer_addr,
+                    host = INSPECTED_OAUTH_TOKEN_HOST,
+                    reason = err.reason_code(),
+                    "AGY loopback proxy rejected malformed HTTP/1.1 request on inspected OAuth2 token stream"
+                );
+                write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
+                break;
+            }
+        };
+        let head = ProxyRequestHead::new(parsed);
+        if head.nominated.contains("host") || head.nominates_encoding() {
+            drop(raw_head_only);
+            write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
+            break;
+        }
+        let client_wants_close = head.nominated.contains("close");
+
+        if let Err((reason, path_label)) = inspect_oauth2_token_request_head_policy(&head) {
+            warn!(
+                %peer_addr,
+                host = INSPECTED_OAUTH_TOKEN_HOST,
+                reason,
+                path = path_label,
+                "blocked disallowed request on inspected OAuth2 token host (403 Forbidden)"
+            );
+            drop(raw_head_only);
+            write_tls_error_and_close(&mut tls_client, HttpError::Forbidden).await;
+            break;
+        }
+
+        let body = if head.parsed.content_length.is_some_and(|cl| cl > 0) {
+            let body_res = tokio::select! {
+                biased;
+                () = wait_for_shutdown(shutdown_rx) => {
+                    let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                    break;
+                }
+                res = read_parsed_request_body_with_trailer_hook(
+                    &mut tls_client,
+                    &head.parsed,
+                    Some(state.route1_idle_read_timeout),
+                    Some(ERROR_WRITE_TIMEOUT),
+                    |_| Ok(()),
+                ) => res,
+            };
+            match body_res {
+                Ok(b) => Zeroizing::new(b),
+                Err(HttpRequestReadError::IdleTimeout) => {
+                    let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                    break;
+                }
+                Err(HttpRequestReadError::Io(ref io_err)) if is_benign_disconnect(io_err) => break,
+                Err(_) => {
+                    write_tls_error_and_close(&mut tls_client, HttpError::BadRequest).await;
+                    break;
+                }
+            }
+        } else {
+            Zeroizing::new(Vec::new())
+        };
+
+        let method = head.parsed.method.to_owned();
+        let forwarded_head = head.forwarded(body.len(), false, false);
+        drop(raw_head_only);
+
+        let mut upstream = match connect_direct_upstream_tls_for_host(
+            &state,
+            INSPECTED_OAUTH_TOKEN_HOST,
+            shutdown_rx,
+        )
+        .await
+        {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                break;
+            }
+            Err(err) => {
+                warn!(
+                    %peer_addr,
+                    host = INSPECTED_OAUTH_TOKEN_HOST,
+                    error = %err,
+                    "inspected OAuth2 token upstream connect failed"
+                );
+                write_tls_error_and_close(&mut tls_client, HttpError::BadGateway).await;
+                break;
+            }
+        };
+
+        let write_ok = match write_request_with_shutdown(
+            &mut upstream,
+            &forwarded_head,
+            &body,
+            DIRECT_UPSTREAM_READ_TIMEOUT,
+            shutdown_rx,
+        )
+        .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                false
+            }
+            Err(err) => {
+                warn!(
+                    %peer_addr,
+                    host = INSPECTED_OAUTH_TOKEN_HOST,
+                    error = %err,
+                    "inspected OAuth2 token upstream write failed"
+                );
+                write_tls_error_and_close(&mut tls_client, HttpError::BadGateway).await;
+                false
+            }
+        };
+        drop(forwarded_head);
+        drop(body);
+        if !write_ok {
+            break;
+        }
+
+        let res = forward_http_response_streaming_with_keep_alive_and_credentials(
+            &mut upstream,
+            &mut tls_client,
+            &method,
+            !client_wants_close,
+            ResponseReadTimeouts::uniform(DIRECT_UPSTREAM_READ_TIMEOUT),
+            state.route1_client_write_timeout,
+            shutdown_rx,
+            state.credential_recorder.as_ref(),
+            state.pii_errors.as_ref(),
+        )
+        .await;
+        let _ = timeout(ERROR_WRITE_TIMEOUT, upstream.shutdown()).await;
+
+        match res {
+            Ok(Some(outcome)) => {
+                if client_wants_close || !outcome.downstream_keep_alive {
+                    let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                    break;
+                }
+            }
+            Ok(None) => {
+                let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                break;
+            }
+            Err(fwd_err) => {
+                warn!(
+                    %peer_addr,
+                    host = INSPECTED_OAUTH_TOKEN_HOST,
+                    error = %fwd_err.err,
+                    "inspected OAuth2 token upstream response failed"
+                );
+                if !fwd_err.blocks_gateway_error {
+                    let err_resp = if fwd_err.credential_record_failed {
+                        HttpError::Forbidden
+                    } else {
+                        HttpError::BadGateway
+                    };
+                    write_tls_error_and_close(&mut tls_client, err_resp).await;
+                } else if !fwd_err.abort_without_close_notify {
+                    let _ = timeout(ERROR_WRITE_TIMEOUT, tls_client.shutdown()).await;
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 async fn connect_direct_upstream_tls_for_host(
     state: &ProxyState,
     upstream_host: &str,
@@ -3564,7 +3934,9 @@ async fn connect_direct_upstream_tls_for_host(
 ) -> Result<Option<tokio_rustls::client::TlsStream<TcpStream>>> {
     let tcp_stream = {
         #[cfg(test)]
-        let test_override = if upstream_host.eq_ignore_ascii_case(INSPECTED_OAUTH_HOST) {
+        let test_override = if upstream_host.eq_ignore_ascii_case(INSPECTED_OAUTH_HOST)
+            || upstream_host.eq_ignore_ascii_case(INSPECTED_OAUTH_TOKEN_HOST)
+        {
             state.test_oauth_upstream_addr
         } else {
             state.test_direct_upstream_addr
@@ -6836,13 +7208,11 @@ mod tests {
     fn test_passthrough_allowlist_and_ip_ssrf_guards() {
         assert_eq!(
             ALLOWED_PASSTHROUGH_HOSTS,
-            &["oauth2.googleapis.com", "accounts.google.com"],
-            "passthrough allowlist must stay minimized strictly to dedicated Google OAuth/Account auth origins (www.googleapis.com uses the inspected OAuth-only route)"
+            &["accounts.google.com"],
+            "passthrough allowlist must stay minimized strictly to dedicated Google Account auth origins (www.googleapis.com and oauth2.googleapis.com use inspected OAuth routes)"
         );
 
         for allowed in [
-            "oauth2.googleapis.com",
-            "OAUTH2.GOOGLEAPIS.COM",
             "accounts.google.com",
             "ACCOUNTS.GOOGLE.COM",
         ] {
@@ -6853,9 +7223,11 @@ mod tests {
         }
 
         for blocked_host in [
-            // Shared multi-API origin moved to inspected OAuth-only route (never blind passthrough):
+            // OAuth origins handled via inspected TLS routes (never blind passthrough):
             "www.googleapis.com",
             "WWW.GOOGLEAPIS.COM",
+            "oauth2.googleapis.com",
+            "OAUTH2.GOOGLEAPIS.COM",
             // Removed non-OAuth / telemetry / broad-API Google hosts:
             "play.googleapis.com",
             "clientservices.googleapis.com",
@@ -6944,8 +7316,9 @@ mod tests {
 
     #[test]
     fn test_passthrough_denies_sibling_inference_endpoints() {
-        // Strictly minimized Google OAuth/Account auth hosts remain allowed.
-        for allowed in ["oauth2.googleapis.com", "accounts.google.com"] {
+        // Strictly minimized Google Account auth host remains allowed in raw passthrough
+        // (oauth2.googleapis.com and www.googleapis.com use inspected TLS routes).
+        for allowed in ["accounts.google.com"] {
             assert!(
                 is_allowed_passthrough_host(allowed),
                 "expected {allowed} to remain allowed for passthrough"
@@ -7411,7 +7784,7 @@ mod tests {
         )
         .await?;
 
-        // 1. GFE IP-coalescing attack: CONNECT oauth2.googleapis.com:443 with TLS SNI set to
+        // 1. GFE IP-coalescing attack: CONNECT accounts.google.com:443 with TLS SNI set to
         //    daily-cloudcode-pa.googleapis.com (and generativelanguage.googleapis.com).
         //    Proxy MUST fail closed and NEVER dial upstream!
         let dummy_pki = generate_ephemeral_pki(DEFAULT_AGY_UPSTREAM_HOST)?;
@@ -7422,7 +7795,7 @@ mod tests {
         ] {
             let mut tcp = TcpStream::connect(proxy.proxy_addr()).await?;
             tcp.write_all(
-                b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n",
+                b"CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n",
             )
             .await?;
             tcp.flush().await?;
@@ -7438,7 +7811,7 @@ mod tests {
                 .context("SNI mismatch rejection must close promptly without timing out")?;
             assert!(
                 tls_res.is_err(),
-                "CONNECT oauth2.googleapis.com with spoofed SNI {spoofed_sni} MUST be rejected"
+                "CONNECT accounts.google.com with spoofed SNI {spoofed_sni} MUST be rejected"
             );
         }
 
@@ -7450,18 +7823,18 @@ mod tests {
             "proxy MUST NOT dial upstream when TLS ClientHello SNI mismatches CONNECT host"
         );
 
-        // 2. Legitimate passthrough: CONNECT oauth2.googleapis.com:443 with matching SNI
+        // 2. Legitimate passthrough: CONNECT accounts.google.com:443 with matching SNI
         //    (case-insensitive, fragmented across 2 TLS records) MUST dial upstream, forward the
         //    exact buffered ClientHello bytes first, and tunnel bidirectionally.
         let ch_body = build_synthetic_client_hello_body(
-            &[(0x0000, build_synthetic_sni_ext(&["OAUTH2.GOOGLEAPIS.COM"]))],
+            &[(0x0000, build_synthetic_sni_ext(&["ACCOUNTS.GOOGLE.COM"]))],
             true,
         );
         let raw_client_hello = wrap_client_hello_in_tls_records(&ch_body, Some(23));
 
         let mut tcp = TcpStream::connect(proxy.proxy_addr()).await?;
         tcp.write_all(
-            b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n",
+            b"CONNECT accounts.google.com:443 HTTP/1.1\r\nHost: accounts.google.com:443\r\n\r\n",
         )
         .await?;
         tcp.flush().await?;
@@ -10930,6 +11303,10 @@ mod tests {
                     pki.oauth_leaf_cert_der,
                     pki.oauth_leaf_key_der,
                 )?,
+                oauth2_token_tls_acceptor: build_tls_acceptor(
+                    pki.oauth2_token_leaf_cert_der,
+                    pki.oauth2_token_leaf_key_der,
+                )?,
                 upstream_tls_connector: build_test_tls_connector(&pki.ca_pem)?,
                 pii_guard: Arc::new(PiiGuard::new(PiiMode::Scrub)),
                 pii_errors: None,
@@ -12544,6 +12921,10 @@ mod tests {
                     pki_l2.oauth_leaf_cert_der,
                     pki_l2.oauth_leaf_key_der,
                 )?,
+                oauth2_token_tls_acceptor: build_tls_acceptor(
+                    pki_l2.oauth2_token_leaf_cert_der,
+                    pki_l2.oauth2_token_leaf_key_der,
+                )?,
                 upstream_tls_connector: build_test_tls_connector(&pki_l2.ca_pem)?,
                 pii_guard: Arc::new(PiiGuard::new(PiiMode::Off)),
                 pii_errors: None,
@@ -13693,5 +14074,50 @@ mod tests {
         assert!(proxy.shutdown_and_drain(Duration::from_secs(3)).await);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_oauth2_token_host_policy_allows_only_oauth2_endpoints() {
+        for (method, path) in [
+            ("POST", "/token"),
+            ("POST", "/o/oauth2/token"),
+            ("POST", "/revoke"),
+            ("GET", "/tokeninfo?access_token=abc"),
+            ("GET", "/v1/certs"),
+            ("GET", "/v3/certs"),
+        ] {
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: oauth2.googleapis.com\r\nContent-Length: 0\r\n\r\n"
+            );
+            let parsed = parse_request_head_for_read(raw.as_bytes()).unwrap();
+            let head = ProxyRequestHead::new(parsed);
+            assert!(
+                inspect_oauth2_token_request_head_policy(&head).is_ok(),
+                "expected {method} {path} on oauth2.googleapis.com to be allowed"
+            );
+        }
+
+        // Disallowed path, spoofed Host, oversized body, chunked body, and GET with body MUST fail closed.
+        for bad_raw in [
+            "POST /v1beta/models/gemini:generateContent HTTP/1.1\r\nHost: oauth2.googleapis.com\r\nContent-Length: 2\r\n\r\n",
+            "POST /token HTTP/1.1\r\nHost: generativelanguage.googleapis.com\r\nContent-Length: 2\r\n\r\n",
+            "POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\nContent-Length: 65536\r\n\r\n",
+            "GET /tokeninfo HTTP/1.1\r\nHost: oauth2.googleapis.com\r\nContent-Length: 10\r\n\r\n",
+            "GET /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\n\r\n",
+            "POST /token/../v1internal:streamGenerateContent HTTP/1.1\r\nHost: oauth2.googleapis.com\r\nContent-Length: 2\r\n\r\n",
+        ] {
+            let rejected = match parse_request_head_for_read(bad_raw.as_bytes()) {
+                Err(_) => true,
+                Ok(parsed) => {
+                    let head = ProxyRequestHead::new(parsed);
+                    inspect_oauth2_token_request_head_policy(&head).is_err()
+                }
+            };
+            assert!(
+                rejected,
+                "expected {bad_raw:?} to be rejected by oauth2.googleapis.com policy"
+            );
+        }
     }
 }
