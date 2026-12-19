@@ -122,12 +122,7 @@ impl Streams<'_> {
     async fn run(&mut self, config: &Config, signer: &Signer) -> Result<Option<u64>> {
         let request = self.request;
         let result = async {
-            let slots = if request.policy == super::review::SOURCE {
-                &config.review_slots
-            } else {
-                &config.slots
-            };
-            let slot = slots.try_acquire().map_err(|_| Busy)?;
+            let slot = config.slots.try_acquire().map_err(|_| Busy)?;
             let (receipt, output) = super::produce(config, request, self, signer).await?;
             ensure!(
                 self.opened == request.stages(),
@@ -406,67 +401,6 @@ mod tests {
         .await?;
         sent?;
         assert_eq!(result.unwrap_err().to_string(), "missing artifact origin");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn numerical_review_binds_script_and_output_over_the_real_link() -> Result<()> {
-        use std::process::Stdio;
-        use tokio::net::UnixListener;
-        let path =
-            std::path::PathBuf::from(format!("/tmp/review-{:032x}.sock", rand::random::<u128>()));
-        let worker = UnixListener::bind(&path)?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let key = Arc::new(PqDualKeypair::generate()?);
-        let pin = key.verifying_key();
-        let service = Arc::new(Config::new(None).with_review_worker(Some(path.clone())));
-        let _download = service.slots.acquire().await?;
-        let config = VerifierConfig::production(false).with_artifact(Arc::clone(&service));
-        let script = b"x=mean([3,5,10])\nprint(x,sqrt(81))";
-        let mut req = Request {
-            task_id: "paper-step".into(),
-            source: format!("base64:{}", crate::base64::encode(script)),
-            policy: super::super::review::SOURCE.into(),
-            transform: super::super::review::TRANSFORM.into(),
-        };
-        let evaluate = async {
-            let (mut conn, _) = worker.accept().await?;
-            let mut input = Vec::new();
-            conn.read_to_end(&mut input).await?;
-            ensure!(input.as_slice() == script, "input differs");
-            let mut child = tokio::process::Command::new("python3")
-                .args(["-IS", "scripts/review_math.py"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?;
-            child.stdin.take().unwrap().write_all(&input).await?;
-            let result = child.wait_with_output().await?;
-            ensure!(result.status.success(), "worker rejected");
-            conn.write_all(b"OK\n").await?;
-            conn.write_all(&result.stdout).await?;
-            conn.shutdown().await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let server = async {
-            let (sock, _) = listener.accept().await?;
-            let stats = run_verifier_connection(sock, key, config).await?;
-            assert_eq!((stats.summaries_signed, stats.connections_opened), (1, 0));
-            Ok::<_, anyhow::Error>(())
-        };
-        let result = timeout(std::time::Duration::from_secs(30), async {
-            tokio::try_join!(evaluate, server, req.fetch(addr, &pin))
-        })
-        .await;
-        std::fs::remove_file(path)?;
-        let (_, _, (proof, output)) = result??;
-        assert_eq!(output.as_slice(), b"[6.0,9.0]");
-        assert!(req.check(&proof, &pin, b"[6,9]").is_err());
-        req.source = "base64:Mg==".into();
-        assert!(req.check(&proof, &pin, &output).is_err());
-        req.transform = IDENTITY.into();
-        assert!(req.validate().is_err());
         Ok(())
     }
 

@@ -7,16 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.33] - 2026-12-19
+
+- Remove hand-rolled verifier-executed paper-review tools (`--review-tools`, `review-runner`, `--review-worker`, `scripts/review_math.py`, and `noldor-review-worker.service`). Paper audits now run directly with unrestricted multi-turn native tools (`noldor run --allow-tools --workdir <DIR>`) and reproduce offline in Docker CI.
+- Add `--workdir <DIR>` to `noldor run` (requires `--allow-tools`) so Claude Code, Codex, and Antigravity can operate inside a caller-managed working directory without deleting it on exit while keeping credential and profile directories isolated and ephemeral.
+- Retain read-only `review_tools_sha384` verification in `noldor verify` and keep daemon protocol v9 (`MIN = 6`) so archived 0.4.31–0.4.32 receipts and existing clients remain fully compatible.
+
 ## [0.4.32] - 2026-12-17
 
-- Accept live Claude Code and Codex 0.177+ Turn-1 harness envelopes in `paper-review-v3:` sessions: allow Claude Code's fixed scrubbed account privacy notice (`<system-reminder>`) and trailing `# Environment` `role: "system"` item, and allow Codex 0.177+'s structured `<filesystem>` XML and harness provenance metadata strictly on the optional leading `<environment_context>` item.
+- Accept live Claude Code and Codex 0.177+ Turn-1 review envelopes.
 
 ## [0.4.31] - 2026-12-17
 
-- Add single-session verified paper-review tools (`--review-tools`, `paper-review-v3:`, protocol v9). The verifier executes bounded Python calculations (`calculate`) and Westmarch archive searches (`lookup`) inside one multi-turn session, enforces exact turn-to-turn prompt and DOI allowlist binding across HTTP and WebSocket reconnects, signs the canonical `review_tools_sha384` commitment in `NoldorSummaryReceipt`, and writes `review-tools.json` alongside the summary receipt.
-- Frame `scripts/review_math.py` socket responses with explicit `OK`/`ERR` status lines so worker crashes report `unavailable` instead of `invalid_script`, and give archive lookups a dedicated concurrency pool separate from heavy artifact transcoding.
-- Disable optional Codex collaboration and feature tools in clean sandboxes (`-c agents.enabled=false` and `-c features.<name>=false`) and reject unexpected server-initiated RPC requests cleanly during multi-turn review sessions.
-- Upgrade verifiers before relays. The verifier accepts protocol v6–v9 relays; relays using `--review-tools` require protocol v9.
+- Single-session verified paper-review tools (superseded in 0.4.33 by frontier Docker CI replay).
 
 ## [0.4.30] - 2026-12-16
 

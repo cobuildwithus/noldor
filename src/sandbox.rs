@@ -120,6 +120,7 @@ impl fmt::Debug for StagedCredentialSecret {
 pub struct CleanWorkspace {
     root: PathBuf,
     workdir: PathBuf,
+    external_workdir: Option<PathBuf>,
     #[cfg(unix)]
     root_dir_file: Option<fs::File>,
     #[cfg(unix)]
@@ -187,6 +188,7 @@ impl CleanWorkspace {
         Ok(Self {
             root: isolated.root,
             workdir: isolated.workdir,
+            external_workdir: None,
             #[cfg(unix)]
             root_dir_file: isolated.root_dir_file,
             #[cfg(unix)]
@@ -777,9 +779,24 @@ impl CleanWorkspace {
         &self.root
     }
 
-    /// Clean empty working directory (`0o700`) for running child CLIs.
+    /// Clean working directory for running child CLIs (defaults to ephemeral `workdir/`).
     pub fn workdir(&self) -> &Path {
-        &self.workdir
+        self.external_workdir.as_deref().unwrap_or(&self.workdir)
+    }
+
+    /// Overrides the child CLI working directory (`--workdir`, only allowed with `--allow-tools`).
+    /// The external directory is never removed when `CleanWorkspace` drops; ephemeral credentials
+    /// and isolated profile directories inside `self.root` are still wiped and removed normally.
+    pub fn set_external_workdir(&mut self, dir: &Path) -> Result<()> {
+        let canonical = fs::canonicalize(dir)
+            .with_context(|| format!("canonicalize --workdir {}", dir.display()))?;
+        let meta = fs::metadata(&canonical)
+            .with_context(|| format!("stat --workdir {}", canonical.display()))?;
+        if !meta.is_dir() {
+            bail!("--workdir {} is not a directory", canonical.display());
+        }
+        self.external_workdir = Some(canonical);
+        Ok(())
     }
 
     /// Isolated `CODEX_HOME` directory if prepared for Codex.
@@ -9422,100 +9439,6 @@ pub fn build_codex_command_with_run_options(
         } else {
             p
         });
-    }
-
-    Ok(cmd)
-}
-
-/// Builds an isolated `codex app-server --stdio` command for multi-turn tool-free
-/// `paper-review-v3:` sessions routed through `relay_base_url`.
-pub fn build_codex_app_server_command(
-    workspace: &CleanWorkspace,
-    relay_base_url: &str,
-    model: Option<&str>,
-    options: CommandRunOptions<'_>,
-) -> Result<tokio::process::Command> {
-    if let Some(m) = model {
-        validate_cli_model_arg(m)
-            .context("invalid CLI model argument passed to build_codex_app_server_command")?;
-    }
-    workspace.verify_root_integrity()?;
-
-    let mut cmd = tokio::process::Command::new("codex");
-    cmd.current_dir(workspace.workdir());
-
-    #[cfg(unix)]
-    let has_isolated_auth = workspace.codex_home().is_some()
-        && (workspace.staged_codex_auth_json().is_some()
-            || workspace.has_root_rel_regular_file(&["codex_home", "auth.json"]));
-    #[cfg(not(unix))]
-    let has_isolated_auth = workspace
-        .codex_home()
-        .is_some_and(|dir| dir.join("auth.json").is_file());
-    let extra_env_keys: &[&str] = if has_isolated_auth {
-        &[]
-    } else {
-        &["OPENAI_API_KEY"]
-    };
-    configure_allowlisted_sandbox_env(
-        &mut cmd,
-        workspace,
-        "codex",
-        false,
-        extra_env_keys,
-        options.task_id,
-    )?;
-
-    cmd.env("OPENAI_BASE_URL", relay_base_url);
-    cmd.env("NO_PROXY", "127.0.0.1,localhost");
-    cmd.env("no_proxy", "127.0.0.1,localhost");
-    cmd.env("CODEX_DISABLE_TELEMETRY", "1");
-    if let Some(codex_home) = workspace.codex_home() {
-        cmd.env("CODEX_HOME", codex_home);
-    }
-
-    cmd.args(["app-server", "--stdio"]);
-    let quoted_url = serde_json::to_string(relay_base_url)
-        .unwrap_or_else(|_| format!("\"{relay_base_url}\""));
-    cmd.args(["-c", &format!("openai_base_url={quoted_url}")]);
-    cmd.args(["-c", CODEX_DISABLE_REASONING_EFFORT_OVERRIDE_CONFIG]);
-    cmd.args(["-c", "web_search=\"disabled\""]);
-    cmd.args(["-c", "approval_policy=\"never\""]);
-    cmd.args(["-c", "sandbox_mode=\"read-only\""]);
-    cmd.args(["-c", "agents.enabled=false"]);
-    if let Some(effort) = options.reasoning_effort {
-        cmd.args([
-            "-c",
-            &format!("model_reasoning_effort=\"{}\"", effort.as_str()),
-        ]);
-    }
-    if let Some(m) = model {
-        let quoted_m = serde_json::to_string(m).unwrap_or_else(|_| format!("\"{m}\""));
-        cmd.args(["-c", &format!("model={quoted_m}")]);
-    }
-    for feat in ["shell_tool", "unified_exec", "view_image", "apps", "browser_use"] {
-        cmd.args(["--disable", feat]);
-    }
-    // Use `-c features.<name>=false` for optional/version-dependent Codex tool surfaces
-    // so newer builds disable collaboration/sleep/catalog/plugin tools without crashing older CLIs.
-    for feat in [
-        "multi_agent",
-        "multi_agent_v2",
-        "sleep_tool",
-        "model_catalog_lookup",
-        "computer_use",
-        "image_generation",
-        "goals",
-        "plugins",
-        "pets",
-        "code_mode_host",
-        "in_app_browser",
-        "tool_suggest",
-        "hooks",
-        "defer_async_user_messaging",
-        "defer_goal_tools",
-    ] {
-        cmd.args(["-c", &format!("features.{feat}=false")]);
     }
 
     Ok(cmd)

@@ -1,12 +1,11 @@
-//! Public HTTPS artifacts and numerical review scripts. The verifier owns TLS. The relay supplies a
+//! Public HTTPS artifacts. The verifier owns TLS. The relay supplies a
 //! connection to the agreed public origin and receives the verified output.
 //! Public artifacts have no API credentials and use no model-specific policy.
 
 pub mod codec;
-pub(crate) mod https;
+mod https;
 pub(crate) mod link;
 mod receipt;
-pub mod review;
 mod youtube;
 
 use anyhow::{Result, ensure};
@@ -32,42 +31,15 @@ pub const MAX_OUTPUT: usize = 24 << 20;
 /// Each transform can be enabled independently. Identity needs no worker.
 pub struct Config {
     socket: Option<PathBuf>,
-    review_worker: Option<PathBuf>,
     slots: Semaphore,
-    review_slots: Semaphore,
-    lookup_slots: Semaphore,
 }
 
 impl Config {
-    pub fn with_review_worker(mut self, worker: Option<PathBuf>) -> Self {
-        self.review_worker = worker;
-        self
-    }
-
     pub fn new(socket: Option<PathBuf>) -> Self {
         Self {
             socket,
-            review_worker: None,
             slots: Semaphore::new(1),
-            // Numerical jobs fit in a few KiB and have their own worker queue.
-            // A slow download or transcode should never block that queue.
-            review_slots: Semaphore::new(4),
-            // Review archive lookups return <= 8 KiB JSON from westmarch.org and
-            // must not contend with heavy artifact transcodes or concurrent --jobs.
-            lookup_slots: Semaphore::new(32),
         }
-    }
-
-    pub(crate) fn review_worker(&self) -> Option<&std::path::Path> {
-        self.review_worker.as_deref()
-    }
-
-    pub(crate) fn review_slots(&self) -> &Semaphore {
-        &self.review_slots
-    }
-
-    pub(crate) fn lookup_slots(&self) -> &Semaphore {
-        &self.lookup_slots
     }
 }
 
@@ -136,11 +108,6 @@ impl Request {
             youtube::POLICY => {
                 youtube::video(&self.source)?;
             }
-            review::SOURCE => {
-                ensure!(self.transform == review::TRANSFORM, Unavailable);
-                review::decode(&self.source)?;
-                return Ok(());
-            }
             _ => anyhow::bail!("unsupported source policy"),
         }
         ensure!(
@@ -152,7 +119,6 @@ impl Request {
 
     fn stages(&self) -> usize {
         match self.policy.as_str() {
-            review::SOURCE => 0,
             youtube::POLICY => 2,
             _ => 1,
         }
@@ -197,14 +163,6 @@ impl Request {
                 && p.transform == self.transform,
             "different artifact request"
         );
-        if self.policy == review::SOURCE {
-            let script = review::decode(&self.source)?;
-            ensure!(
-                p.input_sha384 == hex::encode(sha384_bytes(&script))
-                    && p.input_bytes == script.len() as u64,
-                "different review script"
-            );
-        }
         receipt.verify(key, Some(output))
     }
 
@@ -243,7 +201,6 @@ async fn produce(
             let (body, millis) = youtube::fetch(streams, &request.source, limit).await?;
             (body, Some(millis))
         }
-        review::SOURCE => (review::decode(&request.source)?, None),
         _ => return Err(Unavailable.into()),
     };
     let input_bytes = input.len() as u64;
@@ -261,10 +218,6 @@ async fn produce(
                 );
             }
             mp3
-        }
-        review::TRANSFORM => {
-            let socket = config.review_worker.as_deref().ok_or(Unavailable)?;
-            review::calculate(socket, &input).await?
         }
         _ => return Err(Unavailable.into()),
     };
