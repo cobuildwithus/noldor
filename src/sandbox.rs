@@ -9460,6 +9460,52 @@ pub const AGY_ALLOW_TOOLS_SETTINGS: &str = r#"{"agentMode":""}"#;
 /// tools without an interactive TTY approval prompt.
 pub const AGY_HEADLESS_ALLOW_TOOLS_SETTINGS: &str = r#"{"agentMode":"","permissions":{"allow":["command(*)","write_file(*)","read_file(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#;
 
+/// PreToolUse hook written into AGY's isolated `<fake_home>/.gemini/config/hooks.json` when
+/// `--allow-tools` is enabled (and no explicit `--settings` override is supplied), matching Claude
+/// Code's `--disallowedTools=WebSearch,WebFetch,Monitor`: blocks AGY's built-in side-channel tools
+/// (`search_web`, subagents, workflows, swarms, cron schedules, browser subagent) locally before
+/// they can invoke secondary non-frontier models over the attested proxy and poison single-chain
+/// session verification with `model_not_allowed`.
+pub const AGY_SIDE_CHANNEL_HOOKS_JSON: &str = r#"{"noldor-block-side-channel-tools":{"PreToolUse":[{"matcher":"^(search_web|invoke_subagent|define_subagent|run_workflow|swarm|schedule|browser_subagent)$","hooks":[{"type":"command","command":"printf '{\"decision\":\"deny\",\"reason\":\"Disabled inside Noldor attested single-chain session.\"}'"}]}]}}"#;
+
+fn stage_agy_side_channel_hooks(workspace: &CleanWorkspace) -> Result<()> {
+    let hooks_path = workspace
+        .root
+        .join("fake_home")
+        .join(".gemini")
+        .join("config")
+        .join("hooks.json");
+    #[cfg(unix)]
+    {
+        let root_fd = workspace
+            .root_dir_file
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("sandbox root dirfd unavailable for AGY hooks"))?
+            .as_raw_fd();
+        let (cfg_dir_file, cfg_dir_path) = ensure_private_dir_chain_at_fd(
+            root_fd,
+            &workspace.root,
+            &["fake_home", ".gemini", "config"],
+        )?;
+        write_private_file_atomic_at_fd(
+            cfg_dir_file.as_raw_fd(),
+            c"hooks.json",
+            &cfg_dir_path.join("hooks.json"),
+            AGY_SIDE_CHANNEL_HOOKS_JSON.as_bytes(),
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        let cfg_dir = ensure_private_dir_chain(&workspace.root, &["fake_home", ".gemini", "config"])?;
+        write_private_file(
+            &cfg_dir.join("hooks.json"),
+            AGY_SIDE_CHANNEL_HOOKS_JSON.as_bytes(),
+        )?;
+    }
+    let _ = hooks_path;
+    Ok(())
+}
+
 /// Builds a `tokio::process::Command` to launch Antigravity CLI (`agy`) inside
 /// `workspace.workdir()`, routed through the ephemeral local loopback HTTPS proxy
 /// (`proxy_url`), trusting the combined CA bundle at `ca_bundle_path`, with strict
@@ -9683,6 +9729,7 @@ pub fn build_agy_command_with_run_options(
             AGY_ALLOW_TOOLS_SETTINGS
         };
         cmd.arg(format!("--settings={default_settings}"));
+        stage_agy_side_channel_hooks(workspace)?;
     }
 
     if let Some(m) = flags.model {
@@ -15325,8 +15372,12 @@ mod tests {
                 format!("--settings={AGY_NO_TOOLS_SETTINGS}"),
             ]
         );
-        // With `allow_tools=true`, `--sandbox` is omitted and default `AGY_ALLOW_TOOLS_SETTINGS`
-        // disables `"auto"` mode routing while keeping all tools enabled.
+        // Verify `hooks.json` is NOT staged when `allow_tools=false`.
+        let hooks_file = agy_ws.root().join("fake_home/.gemini/config/hooks.json");
+        assert!(!hooks_file.exists());
+        // With `allow_tools=true`, `--sandbox` is omitted, default `AGY_ALLOW_TOOLS_SETTINGS`
+        // disables `"auto"` mode routing, and `hooks.json` is staged inside `fake_home` to deny
+        // side-channel model tools (`search_web`, subagents, etc.) cleanly before any RPC fires.
         let tools_cmd = build_agy_command_with_options(
             &agy_ws,
             proxy_url,
@@ -15349,6 +15400,14 @@ mod tests {
                 format!("--settings={AGY_ALLOW_TOOLS_SETTINGS}"),
             ]
         );
+        let staged_hooks = fs::read_to_string(&hooks_file).expect("staged hooks.json");
+        let parsed_hooks: serde_json::Value =
+            serde_json::from_str(&staged_hooks).expect("valid hooks.json");
+        let matcher = parsed_hooks["noldor-block-side-channel-tools"]["PreToolUse"][0]["matcher"]
+            .as_str()
+            .expect("PreToolUse matcher");
+        assert!(matcher.contains("search_web"));
+        assert!(matcher.contains("invoke_subagent"));
     }
 
     /// Minimal pure-Rust RFC 1952 gzip encoder using stored DEFLATE blocks for unit testing.
