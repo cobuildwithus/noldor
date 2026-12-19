@@ -2405,9 +2405,15 @@ impl SignedSummaryReceipt {
         }
         let task = self.payload.task_id.as_deref();
         if let Some(ref tools_digest) = self.payload.review_tools_sha384 {
+            let is_hex = |s: &str, len: usize| {
+                s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            };
             let legacy_review_task = task.is_some_and(|id| {
-                id.strip_prefix("paper-review-v3:").is_some_and(|hex| {
-                    hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                id.strip_prefix("paper-review-v3:").is_some_and(|rest| {
+                    is_hex(rest, 32)
+                        || rest
+                            .split_once(":recheck:")
+                            .is_some_and(|(id_hex, sha)| is_hex(id_hex, 32) && is_hex(sha, 64))
                 })
             });
             if !legacy_review_task

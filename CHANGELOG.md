@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.34] - 2026-12-19
+
+- Support Claude Code `2.1.352+` ephemeral trailing `role: "system"` slow-command reminders in both live streaming `TurnContinuityAnchor` and offline receipt chain verification (accepting the new allowlisted reminder, simultaneous distinct allowlisted nudges, and Claude Code's removal/re-insertion of the ephemeral trailing reminder across consecutive tool-calling turns).
+- Route `oauth2.googleapis.com:443` through local inspected TLS termination in `agy_proxy` with strict SNI, `Host`, and OAuth2 token/cert path allowlisting, fixing `agy 1.6.1+` OAuth token refresh hangs caused by TLS 1.3 GREASE ECH (`0xfe0d`) rejection on raw passthrough tunnels while maintaining zero ECH inner-SNI smuggling exposure.
+- Accept archived `paper-review-v3:<id>:recheck:<sha>` task IDs during read-only `review_tools_sha384` receipt verification in `noldor verify`.
+
 ## [0.4.33] - 2026-12-19
 
 - Remove hand-rolled verifier-executed paper-review tools (`--review-tools`, `review-runner`, `--review-worker`, `scripts/review_math.py`, and `noldor-review-worker.service`). Paper audits now run directly with unrestricted multi-turn native tools (`noldor run --allow-tools --workdir <DIR>`) and reproduce offline in Docker CI.
