@@ -28,7 +28,6 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY src ./src
-COPY scripts/review_math.py ./scripts/review_math.py
 
 # Cargo compares source mtimes with cached outputs. COPY can restore older
 # mtimes when switching branches, so invalidate the local crates on a layer
