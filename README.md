@@ -461,31 +461,6 @@ noldor verify-artifact --verifier-pubkey ./pin.json --receipt ./spec.txt.receipt
 - The default policy accepts a direct, complete HTTP 200 response with identity encoding and either Content-Length or chunked framing. It rejects redirects, partial content, empty bodies and files over 24 MiB. Use a lowercase DNS name and an unescaped path. Exit code 3 indicates an unsupported or unavailable source. Code 4 indicates a busy verifier or a rate limit.
 - The `noldor-artifact-v1` receipt signs the ordered JSON payload prefixed by the protocol name and a zero byte. It uses the same two signing keys as model receipts. The default identity transform preserves the SHA-384 digest and length. Omitting `--file` checks only the signed statement. Pin the expected task, URL, policy and transform when accepting someone else's proof. Link it to another receipt by checking that receipt's task and signed input digest against the output digest here.
 
-#### Verified numerical reviews
-
-Starting in 0.4.20, a verifier can evaluate public numerical scripts and sign the exact input and output with the existing artifact protocol. The verifier sends the decoded bytes to a trusted [interpreter](scripts/review_math.py) on a local Unix socket. No client output is accepted. Each receipt commits to the task, public script, policy, transform, SHA-384 digests and lengths. The result attests what the configured worker produced. It cannot establish that the requested calculation is scientifically appropriate.
-
-Install the interpreter from the same build (`noldor review-runner` prints the exact bytes) at `/usr/local/lib/noldor/review_math.py` with a system Python 3.10 or later. Run the [service](scripts/noldor-review-worker.service) under a dedicated `noldor-review` user and group. Give the verifier supplementary membership in that group. Keep the worker isolated from credentials, signing keys and the network. Start it before the verifier and add `--review-worker /run/noldor-review/worker.sock` to the verifier options. This also enables public HTTPS artifacts. Without the worker, numerical requests fail closed.
-
-The `python-math-v1` interpreter walks a restricted Python syntax tree. It supports up to 47 scalar assignments using arithmetic, selected math functions and list statistics, followed by a single print of up to 32 numbers. It accepts up to 1,500 printable ASCII bytes including line feeds. Numbers use floating-point arithmetic and the JSON result rounds to 12 significant digits. The interpreter never passes the script to Python for execution. Keep scripts public and free of personal information.
-
-```sh
-printf 'n=12+16\nprint(n,sqrt(49))' > calculation.py
-source_arg="base64:$(openssl base64 -A -in calculation.py)"
-task=$(openssl rand -hex 16)
-noldor fetch --verifier 127.0.0.1:7443 --verifier-pubkey ./pin.json \
-  --task-id "$task" --source "$source_arg" --policy inline-script-v1 \
-  --transform python-math-v1 --out result.json
-noldor verify-artifact --verifier-pubkey ./pin.json --receipt result.json.receipt.json \
-  --file result.json --task-id "$task" --source "$source_arg" \
-  --policy inline-script-v1 --transform python-math-v1
-noldor review-runner > review_math.py
-python3 -IS review_math.py < calculation.py > replay.json
-cmp result.json replay.json
-```
-
-A review host should bind each artifact task to the signed model request and bind the next model input to that receipt and its exact result. Leave native CLI tools disabled so all results go through this verification path. Use a distinct task ID for each signed inference. Westmarch uses this pattern for numerical scripts and for credential-free HTTPS searches of its open paper archive.
-
 #### Optional media support
 
 The `youtube-opus-251-v1` policy accepts a canonical public watch URL. It requires the matching playable video, a single original Opus stream and a direct media URL issued in the authenticated page. It fetches the complete stream and checks the advertised byte count. A page without a usable direct address cannot establish the media source. The temporary media URL stays out of the receipt.
@@ -507,9 +482,9 @@ For `--transform mp3-160k-v1`, run the [conversion worker](scripts/noldor-artifa
 
 | Axis | Current Value | Where | Compatibility Contract |
 |---|---|---|---|
-| **Crate & CLI SemVer** | `0.4.32` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
+| **Crate & CLI SemVer** | `0.4.33` (`noldor --version`) | `Cargo.toml`, `noldor::VERSION`, `NoldorReceipt.noldor_version` | Follows SemVer + git tags (`v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, …); see [CHANGELOG.md](./CHANGELOG.md). |
 | **Receipt Schemas** | `noldor-cnsa2-v1`, `noldor-cnsa2-summary-v1` | `NoldorReceipt.protocol`, `NoldorSummaryReceipt.protocol` | Additive optional fields stay on `v1`; separate Dual-PQ signing domains prevent cross-schema replay. |
-| **Daemon Wire Protocol** | `9` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Upgrade verifiers first. They accept v6, v7, and v8 relays with their earlier summary rules. New relays require v9 before starting a model request. |
+| **Daemon Wire Protocol** | `9` | `DAEMON_PROTOCOL_VERSION` (`DaemonHello`) | Upgrade verifiers first. They accept v6–v9 relays seamlessly. |
 
 Releases are tagged as `vX.Y.Z` on `main` and published under [GitHub Releases](https://github.com/cobuildwithus/noldor/releases).
 

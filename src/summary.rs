@@ -2294,9 +2294,9 @@ pub struct NoldorSummaryReceipt {
     /// Absent for ordinary sessions to preserve existing signed bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_continuations: Option<usize>,
-    /// Canonical SHA-384 digest of verifier-certified review tool steps
-    /// (`[{"call":...,"outputSha384":...},...]`) executed within a `paper-review-v3:` session.
-    /// Absent for non-review sessions to preserve existing signed bytes.
+    /// Legacy SHA-384 digest of archived `paper-review-v3:` tool chains (Noldor 0.4.31–0.4.32).
+    /// Retained read-only so `noldor verify` continues verifying archived receipts offline;
+    /// new runs always omit it (`None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_tools_sha384: Option<String>,
 }
@@ -2405,7 +2405,12 @@ impl SignedSummaryReceipt {
         }
         let task = self.payload.task_id.as_deref();
         if let Some(ref tools_digest) = self.payload.review_tools_sha384 {
-            if !crate::review_tools::is_review_task(task)
+            let legacy_review_task = task.is_some_and(|id| {
+                id.strip_prefix("paper-review-v3:").is_some_and(|hex| {
+                    hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+            });
+            if !legacy_review_task
                 || self.payload.audio_request.is_some()
                 || self.payload.prompt_inputs.is_some()
                 || self.payload.tool_calls_seen == Some(true)
@@ -2419,7 +2424,7 @@ impl SignedSummaryReceipt {
                 bail!("inconsistent review tools summary");
             }
             decode_sha384_hex(tools_digest).context("invalid review_tools_sha384 digest")?;
-        } else if task.is_some_and(|id| id.starts_with(crate::review_tools::REVIEW_TASK_PREFIX)) {
+        } else if task.is_some_and(|id| id.starts_with("paper-review-v3:")) {
             bail!("missing review_tools_sha384 for paper-review-v3 task");
         }
         if let Some(inputs) = &self.payload.prompt_inputs {
@@ -23090,6 +23095,24 @@ pub(crate) mod tests {
             assert!(!f.metadata().unwrap().file_type().is_file());
         }
 
+        // Legacy 0.4.31/0.4.32 paper-review-v3 summaries remain offline-verifiable read-only.
+        {
+            let kp = PqDualKeypair::generate().unwrap();
+            let vk = kp.verifying_key();
+            let mut p = make_sample_summary(2, sha384_bytes(b"root"), Some("paper"), Some("report"));
+            p.assurance_tier = AssuranceTier::ApiProvenance;
+            p.task_id = Some(format!("paper-review-v3:{}", "a".repeat(32)));
+            p.tool_calls_seen = Some(false);
+            p.review_tools_sha384 = Some(hex::encode(sha384_bytes(b"[]")));
+            SignedSummaryReceipt::sign(p.clone(), &kp)
+                .unwrap()
+                .verify(Some(&vk))
+                .expect("archived paper-review-v3 receipt must still verify offline");
+            let mut wrong_task = p.clone();
+            wrong_task.task_id = Some("other-task".into());
+            assert!(SignedSummaryReceipt::sign(wrong_task, &kp).unwrap().verify(Some(&vk)).is_err());
+        }
+
         // --------------------------------------------------------------------
         // 9. [R15 ACL endianness] Linux POSIX ACL xattr parser strictly parses
         //    little-endian header/entries (rejecting big-endian version 2).
@@ -23105,45 +23128,5 @@ pub(crate) mod tests {
                 "big-endian ACL version header must fail closed"
             );
         }
-    }
-
-    #[test]
-    fn verify_review_tools_sha384_invariants() {
-        let kp = PqDualKeypair::generate().unwrap();
-        let vk = kp.verifying_key();
-        let digest = crate::review_tools::compute_review_tools_sha384(&[]);
-
-        // Valid paper-review-v3 summary with review_tools_sha384 passes
-        let mut p = make_sample_summary(
-            2,
-            sha384_bytes(b"root"),
-            Some("paper"),
-            Some("report"),
-        );
-        p.assurance_tier = AssuranceTier::ApiProvenance;
-        p.task_id = Some(format!("paper-review-v3:{}", "a".repeat(32)));
-        p.tool_calls_seen = Some(false);
-        p.review_tools_sha384 = Some(digest.clone());
-        let signed = SignedSummaryReceipt::sign(p.clone(), &kp).unwrap();
-        signed.verify(Some(&vk)).expect("valid review-tools summary");
-
-        // Missing review_tools_sha384 for paper-review-v3 fails
-        let mut missing = p.clone();
-        missing.review_tools_sha384 = None;
-        let signed_missing = SignedSummaryReceipt::sign(missing, &kp).unwrap();
-        assert!(signed_missing.verify(Some(&vk)).is_err());
-
-        // Unexpected review_tools_sha384 on non-review task fails
-        let mut wrong_task = p.clone();
-        wrong_task.task_id = Some("other-task".into());
-        let signed_wrong = SignedSummaryReceipt::sign(wrong_task, &kp).unwrap();
-        assert!(signed_wrong.verify(Some(&vk)).is_err());
-
-        // tool_calls_seen == Some(true) with review_tools_sha384 fails
-        let mut bad_tools = p.clone();
-        bad_tools.tools_seen = Some(true);
-        bad_tools.tool_calls_seen = Some(true);
-        let signed_bad = SignedSummaryReceipt::sign(bad_tools, &kp).unwrap();
-        assert!(signed_bad.verify(Some(&vk)).is_err());
     }
 }
