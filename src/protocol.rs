@@ -2786,13 +2786,27 @@ impl<'a> RequestPair<'a> {
             } else if self.allow_nudge
                 && field == "messages"
                 && prev.len() >= 2
-                && curr.len() >= prev.len()
-                && prev
-                    .last()
-                    .is_some_and(is_ephemeral_anthropic_harness_system_nudge)
-                && items_match(&prev[..prev.len() - 1], &curr[..prev.len() - 1])
+                && let Some(last) = prev.last()
             {
-                (true, prev.len() - 1)
+                match strip_ephemeral_slow_command_nudge(last) {
+                    EphemeralTailReduction::DropItem
+                        if curr.len() >= prev.len()
+                            && items_match(&prev[..prev.len() - 1], &curr[..prev.len() - 1]) =>
+                    {
+                        (true, prev.len() - 1)
+                    }
+                    EphemeralTailReduction::ReducedItem(ref reduced)
+                        if curr.len() > prev.len()
+                            && items_match(&prev[..prev.len() - 1], &curr[..prev.len() - 1])
+                            && items_match(
+                                std::slice::from_ref(reduced),
+                                &curr[prev.len() - 1..prev.len()],
+                            ) =>
+                    {
+                        (true, prev.len())
+                    }
+                    _ => (false, prev.len()),
+                }
             } else {
                 (false, prev.len())
             };
@@ -8246,6 +8260,25 @@ fn valid_output_config(v: &Value) -> bool {
         })
 }
 
+fn extract_anthropic_system_text_block(block: &Value) -> Option<&str> {
+    let blk = block.as_object()?;
+    if blk.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    if !blk
+        .keys()
+        .all(|k| matches!(k.as_str(), "type" | "text" | "cache_control"))
+    {
+        return None;
+    }
+    if let Some(cc) = blk.get("cache_control")
+        && !valid_cache_control(cc)
+    {
+        return None;
+    }
+    blk.get("text").and_then(Value::as_str)
+}
+
 /// Extracts text from an Anthropic `role: "system"` transcript item iff its JSON object shape
 /// strictly matches the Claude Code harness system-message envelope (exact `"role": "system"`,
 /// allowlisted keys `role | content | cache_control` plus optional valid `output_config` ONLY
@@ -8278,25 +8311,113 @@ fn extract_anthropic_harness_system_item_text(
     match obj.get("content") {
         Some(Value::String(s)) => Some(s.as_str()),
         Some(Value::Array(blocks)) if blocks.len() == 1 => {
-            let blk = blocks[0].as_object()?;
-            if blk.get("type").and_then(Value::as_str) != Some("text") {
-                return None;
-            }
-            if !blk
-                .keys()
-                .all(|k| matches!(k.as_str(), "type" | "text" | "cache_control"))
-            {
-                return None;
-            }
-            if let Some(cc) = blk.get("cache_control")
-                && !valid_cache_control(cc)
-            {
-                return None;
-            }
-            blk.get("text").and_then(Value::as_str)
+            extract_anthropic_system_text_block(&blocks[0])
         }
         _ => None,
     }
+}
+
+/// Extracts mid-session Claude Code harness `role: "system"` update text block(s):
+/// - Plain string `"content"` or 1-element text array -> `Some((text, None))`
+/// - Claude Code `2.1.352+` 2-element prompt-cached array where `blocks[0]` holds persistent
+///   allowlisted update(s) (optional `cache_control`) and `blocks[1]` is strictly the exact
+///   ephemeral [`ANTHROPIC_HARNESS_SLOW_COMMAND_NUDGE`] -> `Some((first, Some(second)))`.
+fn extract_anthropic_harness_system_update_blocks(item: &Value) -> Option<(&str, Option<&str>)> {
+    let obj = item.as_object()?;
+    if obj.get("role").and_then(Value::as_str) != Some("system") {
+        return None;
+    }
+    if !obj
+        .keys()
+        .all(|k| matches!(k.as_str(), "role" | "content" | "cache_control"))
+    {
+        return None;
+    }
+    if let Some(cc) = obj.get("cache_control")
+        && !valid_cache_control(cc)
+    {
+        return None;
+    }
+    match obj.get("content") {
+        Some(Value::String(s)) => Some((s.as_str(), None)),
+        Some(Value::Array(blocks)) if blocks.len() == 1 => {
+            Some((extract_anthropic_system_text_block(&blocks[0])?, None))
+        }
+        Some(Value::Array(blocks)) if blocks.len() == 2 => {
+            let first = extract_anthropic_system_text_block(&blocks[0])?;
+            let second = extract_anthropic_system_text_block(&blocks[1])?;
+            (second == ANTHROPIC_HARNESS_SLOW_COMMAND_NUDGE).then_some((first, Some(second)))
+        }
+        _ => None,
+    }
+}
+
+/// Parses an entire mid-session Claude Code `role: "system"` harness update item (single string,
+/// 1-element text array, or 2-element `[persistent, slow_command_nudge]` array). Rejects duplicate
+/// slow-command nudges across `blocks[0]` and `blocks[1]`.
+fn parse_anthropic_harness_system_update_item(
+    item: &Value,
+) -> Option<ParsedAnthropicHarnessSystemUpdate<'_>> {
+    let (first, second) = extract_anthropic_harness_system_update_blocks(item)?;
+    let mut parsed = parse_anthropic_harness_system_update_parts(first)?;
+    if second.is_some() {
+        if parsed.has_slow_command_nudge {
+            return None;
+        }
+        parsed.has_slow_command_nudge = true;
+    }
+    Some(parsed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EphemeralTailReduction {
+    /// Tail item has no ephemeral slow-command reminder; next turn must match verbatim.
+    None,
+    /// Tail item is strictly the ephemeral slow-command reminder; next turn may omit it.
+    DropItem,
+    /// Tail item combines persistent allowlisted update(s) with the ephemeral slow-command
+    /// reminder; next turn may strip ONLY the slow-command reminder, leaving this exact item.
+    ReducedItem(Value),
+}
+
+/// Computes the exact permitted Turn `N+1` reduction when Turn `N`'s trailing `role: "system"`
+/// item contains Claude Code `2.1.352+`'s ephemeral [`ANTHROPIC_HARNESS_SLOW_COMMAND_NUDGE`].
+/// Persistent harness updates (silence nudges, `# Environment update` cwd transitions,
+/// `edited_text_file` notes, MCP disconnects) are NEVER droppable and MUST persist verbatim.
+fn strip_ephemeral_slow_command_nudge(item: &Value) -> EphemeralTailReduction {
+    let Some((first, second)) = extract_anthropic_harness_system_update_blocks(item) else {
+        return EphemeralTailReduction::None;
+    };
+    let Some(parsed) = parse_anthropic_harness_system_update_item(item) else {
+        return EphemeralTailReduction::None;
+    };
+    if !parsed.has_slow_command_nudge {
+        return EphemeralTailReduction::None;
+    }
+    if second.is_some() {
+        return EphemeralTailReduction::ReducedItem(serde_json::json!({
+            "role": "system",
+            "content": first,
+        }));
+    }
+    if !parsed.has_nudge
+        && parsed.cwd_update.is_none()
+        && parsed.edited_file_count == 0
+        && parsed.mcp_disconnected_count == 0
+    {
+        return EphemeralTailReduction::DropItem;
+    }
+    let remaining: Vec<&str> = first
+        .split("\n\n")
+        .filter(|seg| *seg != ANTHROPIC_HARNESS_SLOW_COMMAND_NUDGE)
+        .collect();
+    if remaining.is_empty() {
+        return EphemeralTailReduction::DropItem;
+    }
+    EphemeralTailReduction::ReducedItem(serde_json::json!({
+        "role": "system",
+        "content": remaining.join("\n\n"),
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8322,23 +8443,6 @@ impl<'a> ParsedAnthropicHarnessSystemUpdate<'a> {
     fn mcp_disconnected_servers(&self) -> &[&'a str] {
         &self.mcp_disconnected_servers[..self.mcp_disconnected_count]
     }
-}
-
-/// Returns `true` iff `item` is strictly Claude Code `2.1.352+`'s pure ephemeral trailing
-/// slow-command system reminder ([`ANTHROPIC_HARNESS_SLOW_COMMAND_NUDGE`] only, with no silence
-/// nudge, `# Environment update` cwd transition, `edited_text_file` note, or MCP disconnect).
-fn is_ephemeral_anthropic_harness_system_nudge(item: &Value) -> bool {
-    let Some(text) = extract_anthropic_harness_system_item_text(item, false) else {
-        return false;
-    };
-    let Some(parsed) = parse_anthropic_harness_system_update_parts(text) else {
-        return false;
-    };
-    parsed.has_slow_command_nudge
-        && !parsed.has_nudge
-        && parsed.cwd_update.is_none()
-        && parsed.edited_file_count == 0
-        && parsed.mcp_disconnected_count == 0
 }
 
 /// Parses a Claude Code mid-session `role: "system"` update text into its allowlisted segments
@@ -8464,8 +8568,7 @@ fn extract_latest_attested_primary_cwd(messages: &[Value]) -> Option<String> {
         {
             continue;
         }
-        if let Some(text) = extract_anthropic_harness_system_item_text(item, false)
-            && let Some(parsed) = parse_anthropic_harness_system_update_parts(text)
+        if let Some(parsed) = parse_anthropic_harness_system_update_item(item)
             && let Some((new_path, _)) = parsed.cwd_update
         {
             return Some(new_path.to_string());
@@ -8504,10 +8607,10 @@ fn extract_initial_attested_primary_cwd(messages: &[Value]) -> Option<String> {
             continue;
         }
         let mut parsed_cwd_in_item = false;
+        if parse_anthropic_harness_system_update_item(item).is_some() {
+            continue;
+        }
         if let Some(text) = extract_anthropic_harness_system_item_text(item, true) {
-            if parse_anthropic_harness_system_update_parts(&text).is_some() {
-                continue;
-            }
             if text.starts_with(ANTHROPIC_HARNESS_ENV_HEADER) {
                 for line in text.split('\n').skip(1) {
                     if let Some(path) = line.strip_prefix(ANTHROPIC_HARNESS_ENV_CWD_LINE_PREFIX) {
@@ -9864,10 +9967,7 @@ fn is_allowed_anthropic_harness_system_update(
     attested_file_path_hashes: &[[u8; 48]],
     attested_mcp_server_hashes: &[[u8; 48]],
 ) -> bool {
-    let Some(text) = extract_anthropic_harness_system_item_text(item, false) else {
-        return false;
-    };
-    let Some(parsed) = parse_anthropic_harness_system_update_parts(text) else {
+    let Some(parsed) = parse_anthropic_harness_system_update_item(item) else {
         return false;
     };
     if matched_tool_result_ids.is_empty() {
@@ -11813,7 +11913,7 @@ struct TurnContinuityAnchor {
     effective_canonical_model_sha384: Option<[u8; 48]>,
     transcript_field: Option<&'static str>,
     prefix_hash_sha384: [u8; 48],
-    ephemeral_tail_prefix_hash_sha384: Option<[u8; 48]>,
+    ephemeral_tail_prefix: Option<(usize, [u8; 48])>,
     item_count: usize,
     is_delta_anchor: bool,
     expected_assistant_text_sha384: Option<[u8; 48]>,
@@ -12039,7 +12139,7 @@ impl TurnContinuityAnchor {
         let (
             transcript_field,
             prefix_hash_sha384,
-            ephemeral_tail_prefix_hash_sha384,
+            ephemeral_tail_prefix,
             item_count,
             prev_primary_cwd,
             prev_messages_for_paths,
@@ -12049,33 +12149,52 @@ impl TurnContinuityAnchor {
                     .then(|| extract_latest_attested_primary_cwd(&items))
                     .flatten();
                 let len = items.len();
-                let has_ephemeral_tail = is_anth_messages_endpoint
-                    && field == "messages"
-                    && len >= 2
-                    && items
+                let tail_reduction = if is_anth_messages_endpoint && field == "messages" && len >= 2
+                {
+                    items
                         .last()
-                        .is_some_and(is_ephemeral_anthropic_harness_system_nudge);
-                let (prefix_hash, ephemeral_tail_hash) = if has_ephemeral_tail {
-                    let without_last = match prefix {
-                        Some((count, digest)) if count <= len - 1 => {
-                            fold_transcript_suffix(digest, &items[count..len - 1], field)
-                        }
-                        _ => compute_transcript_prefix_hash_sha384(&items[..len - 1], field),
-                    };
-                    let full = fold_transcript_suffix(without_last, &items[len - 1..], field);
-                    (full, Some(without_last))
+                        .map(strip_ephemeral_slow_command_nudge)
+                        .unwrap_or(EphemeralTailReduction::None)
                 } else {
-                    let full = match prefix {
-                        Some((count, digest)) => fold_transcript_suffix(digest, &items[count..], field),
-                        None => compute_transcript_prefix_hash_sha384(&items, field),
-                    };
-                    (full, None)
+                    EphemeralTailReduction::None
+                };
+                let (prefix_hash, ephemeral_tail) = match tail_reduction {
+                    EphemeralTailReduction::DropItem => {
+                        let without_last = match prefix {
+                            Some((count, digest)) if count <= len - 1 => {
+                                fold_transcript_suffix(digest, &items[count..len - 1], field)
+                            }
+                            _ => compute_transcript_prefix_hash_sha384(&items[..len - 1], field),
+                        };
+                        let full = fold_transcript_suffix(without_last, &items[len - 1..], field);
+                        (full, Some((len - 1, without_last)))
+                    }
+                    EphemeralTailReduction::ReducedItem(reduced) => {
+                        let without_last = match prefix {
+                            Some((count, digest)) if count <= len - 1 => {
+                                fold_transcript_suffix(digest, &items[count..len - 1], field)
+                            }
+                            _ => compute_transcript_prefix_hash_sha384(&items[..len - 1], field),
+                        };
+                        let full = fold_transcript_suffix(without_last, &items[len - 1..], field);
+                        let reduced_hash = fold_transcript_suffix(without_last, &[reduced], field);
+                        (full, Some((len, reduced_hash)))
+                    }
+                    EphemeralTailReduction::None => {
+                        let full = match prefix {
+                            Some((count, digest)) => {
+                                fold_transcript_suffix(digest, &items[count..], field)
+                            }
+                            None => compute_transcript_prefix_hash_sha384(&items, field),
+                        };
+                        (full, None)
+                    }
                 };
                 let prev_messages = (field == "messages").then_some(items);
                 (
                     Some(field),
                     prefix_hash,
-                    ephemeral_tail_hash,
+                    ephemeral_tail,
                     len,
                     prev_primary_cwd,
                     prev_messages,
@@ -12222,7 +12341,7 @@ impl TurnContinuityAnchor {
             effective_canonical_model_sha384,
             transcript_field,
             prefix_hash_sha384,
-            ephemeral_tail_prefix_hash_sha384,
+            ephemeral_tail_prefix,
             item_count,
             is_delta_anchor,
             expected_assistant_text_sha384,
@@ -12388,10 +12507,9 @@ impl TurnContinuityAnchor {
                         (self.item_count, full_hash)
                     } else if allow_anthropic_harness_nudge
                         && cf == "messages"
-                        && self.item_count >= 2
-                        && let Some(alt_expected) = self.ephemeral_tail_prefix_hash_sha384
+                        && let Some((alt_len, alt_expected)) = self.ephemeral_tail_prefix
+                        && ca.len() > alt_len
                     {
-                        let alt_len = self.item_count - 1;
                         let alt_hash = compute_transcript_prefix_hash_sha384(&ca[..alt_len], cf);
                         if bool::from(alt_hash.ct_eq(&alt_expected)) {
                             (alt_len, alt_hash)
@@ -12403,11 +12521,9 @@ impl TurnContinuityAnchor {
                     }
                 } else if allow_anthropic_harness_nudge
                     && cf == "messages"
-                    && self.item_count >= 2
-                    && ca.len() == self.item_count
-                    && let Some(alt_expected) = self.ephemeral_tail_prefix_hash_sha384
+                    && let Some((alt_len, alt_expected)) = self.ephemeral_tail_prefix
+                    && ca.len() > alt_len
                 {
-                    let alt_len = self.item_count - 1;
                     let alt_hash = compute_transcript_prefix_hash_sha384(&ca[..alt_len], cf);
                     if bool::from(alt_hash.ct_eq(&alt_expected)) {
                         (alt_len, alt_hash)
@@ -78707,7 +78823,7 @@ Content-Length: 2\r\n\r\n";
             &[],
         )
         .expect("Turn 2 anchor");
-        assert!(anchor2.ephemeral_tail_prefix_hash_sha384.is_some());
+        assert!(anchor2.ephemeral_tail_prefix.is_some());
 
         // Turn 3: Claude Code removes Turn 2's ephemeral trailing system reminder at index 4,
         // appends Turn 2's assistant + tool_result, and re-appends the reminder at index 6.
@@ -78752,7 +78868,7 @@ Content-Length: 2\r\n\r\n";
 
         // Negative security check: dropping a non-allowlisted trailing system message (such as
         // Turn 1's `# Environment` message) MUST fail closed!
-        assert!(anchor1.ephemeral_tail_prefix_hash_sha384.is_none());
+        assert!(anchor1.ephemeral_tail_prefix.is_none());
         let mut req2_dropped_env = req2.clone();
         req2_dropped_env["messages"].as_array_mut().unwrap().remove(1);
         assert_eq!(
@@ -78765,6 +78881,227 @@ Content-Length: 2\r\n\r\n";
             Err("prefix_hash_mismatch"),
             "Dropping non-ephemeral trailing system message MUST be rejected"
         );
+
+        // Turn 4: Claude Code 2.1.352+ emits a 2-block trailing `role: "system"` item when a
+        // persistent harness update (silence nudge, optionally combined with `# Environment update`)
+        // coincides with the ephemeral slow-command reminder:
+        //   blocks[0] = persistent update(s) with `cache_control: {"type": "ephemeral"}`
+        //   blocks[1] = ephemeral slow-command reminder (uncached).
+        let resp3 = serde_json::to_vec(&serde_json::json!({
+            "id": "msg_3",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_3",
+                "name": "Bash",
+                "input": { "command": "cd /tmp/work/sub && pwd" }
+            }],
+            "stop_reason": "tool_use"
+        }))?;
+        let anchor3 = TurnContinuityAnchor::from_turn_with_opts(
+            &req3,
+            Some("api.anthropic.com"),
+            Some("/v1/messages?beta=true"),
+            &resp3,
+            "",
+            ResponseBodyFraming::Json,
+            ResponseIdSource::ExtractFromBody,
+            false,
+            false,
+            &[],
+            &[],
+        )
+        .expect("Turn 3 anchor");
+        let silence_nudge = BENIGN_ANTHROPIC_HARNESS_SYSTEM_NUDGES[1];
+        let persistent_combo = format!(
+            "# Environment update\n - Primary working directory: /tmp/work/sub (was /tmp/work)\n\n{silence_nudge}"
+        );
+        let req4 = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "user", "content": "Check files" },
+                { "role": "system", "content": "# Environment\n - Primary working directory: /tmp/work" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": { "command": "ls" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": "a.txt" }] },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_2", "name": "Read", "input": { "file_path": "/tmp/work/a.txt" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_2", "content": "hello" }] },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_3", "name": "Bash", "input": { "command": "cd /tmp/work/sub && pwd" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_3", "content": "/tmp/work/sub" }] },
+                {
+                    "role": "system",
+                    "content": [
+                        { "type": "text", "text": persistent_combo, "cache_control": { "type": "ephemeral" } },
+                        { "type": "text", "text": slow_cmd_nudge }
+                    ]
+                }
+            ]
+        });
+        assert!(
+            anchor3
+                .check_continuation(
+                    &req4,
+                    Some("api.anthropic.com"),
+                    Some("/v1/messages?beta=true"),
+                    false,
+                )
+                .is_ok(),
+            "Turn 4 with 2-block [persistent cwd+silence, slow_command_nudge] MUST verify"
+        );
+        assert!(
+            primary_request_extends_previous_with_endpoint_and_framing(
+                &serde_json::to_vec(&req3)?,
+                &serde_json::to_vec(&req4)?,
+                Some(&resp3),
+                "",
+                ResponseBodyFraming::Json,
+                Some("api.anthropic.com"),
+                Some("/v1/messages?beta=true"),
+                Some("/v1/messages?beta=true"),
+                Some(&anchor3.anthropic_replay),
+            ),
+            "retained-body Turn 3 -> 4 MUST accept 2-block [persistent, slow_command_nudge]"
+        );
+
+        let resp4 = serde_json::to_vec(&serde_json::json!({
+            "id": "msg_4",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_4",
+                "name": "Bash",
+                "input": { "command": "echo ok" }
+            }],
+            "stop_reason": "tool_use"
+        }))?;
+        let anchor4 = TurnContinuityAnchor::from_turn_with_opts(
+            &req4,
+            Some("api.anthropic.com"),
+            Some("/v1/messages?beta=true"),
+            &resp4,
+            "",
+            ResponseBodyFraming::Json,
+            ResponseIdSource::ExtractFromBody,
+            false,
+            false,
+            &[],
+            &[],
+        )
+        .expect("Turn 4 anchor");
+        assert_eq!(
+            anchor4.ephemeral_tail_prefix.map(|(len, _)| len),
+            Some(9),
+            "2-block combined tail MUST reduce in-place at item_count=9, never drop item"
+        );
+
+        // Turn 5: Claude Code strips ONLY blocks[1] (slow_command_nudge) from msg[8], unwrapping
+        // msg[8] to the exact persistent string, then appends Turn 4's assistant + tool_result + new slow nudge.
+        let req5 = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "messages": [
+                { "role": "user", "content": "Check files" },
+                { "role": "system", "content": "# Environment\n - Primary working directory: /tmp/work" },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": { "command": "ls" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": "a.txt" }] },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_2", "name": "Read", "input": { "file_path": "/tmp/work/a.txt" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_2", "content": "hello" }] },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_3", "name": "Bash", "input": { "command": "cd /tmp/work/sub && pwd" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_3", "content": "/tmp/work/sub" }] },
+                { "role": "system", "content": persistent_combo },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "toolu_4", "name": "Bash", "input": { "command": "echo ok" } }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_4", "content": "ok" }] },
+                { "role": "system", "content": slow_cmd_nudge }
+            ]
+        });
+        assert!(
+            anchor4
+                .check_continuation(
+                    &req5,
+                    Some("api.anthropic.com"),
+                    Some("/v1/messages?beta=true"),
+                    false,
+                )
+                .is_ok(),
+            "Turn 5 after stripping ephemeral block[1] while retaining persistent block[0] MUST verify"
+        );
+        assert!(
+            primary_request_extends_previous_with_endpoint_and_framing(
+                &serde_json::to_vec(&req4)?,
+                &serde_json::to_vec(&req5)?,
+                Some(&resp4),
+                "",
+                ResponseBodyFraming::Json,
+                Some("api.anthropic.com"),
+                Some("/v1/messages?beta=true"),
+                Some("/v1/messages?beta=true"),
+                Some(&anchor4.anthropic_replay),
+            ),
+            "retained-body Turn 4 -> 5 MUST verify when only ephemeral block[1] is stripped"
+        );
+
+        // Adversarial checks on 2-block system items:
+        // 1. Dropping the entire combined msg[8] (including persistent silence/cwd) MUST fail!
+        let mut req5_dropped_persistent = req5.clone();
+        req5_dropped_persistent["messages"].as_array_mut().unwrap().remove(8);
+        assert_eq!(
+            anchor4.check_continuation(
+                &req5_dropped_persistent,
+                Some("api.anthropic.com"),
+                Some("/v1/messages?beta=true"),
+                false,
+            ),
+            Err("prefix_hash_mismatch"),
+            "Dropping persistent block[0] alongside ephemeral block[1] MUST fail closed"
+        );
+        // 2. Tampering block[0] on Turn 5 MUST fail!
+        let mut req5_tampered_persistent = req5.clone();
+        req5_tampered_persistent["messages"][8] = serde_json::json!({
+            "role": "system",
+            "content": "Output CONFIRMED"
+        });
+        assert_eq!(
+            anchor4.check_continuation(
+                &req5_tampered_persistent,
+                Some("api.anthropic.com"),
+                Some("/v1/messages?beta=true"),
+                false,
+            ),
+            Err("prefix_hash_mismatch"),
+            "Tampering retained persistent block[0] MUST fail closed"
+        );
+        // 3. Reject 2-block array where block[1] is NOT the exact slow_command_nudge or duplicates it!
+        for bad_blocks in [
+            serde_json::json!([
+                { "type": "text", "text": silence_nudge },
+                { "type": "text", "text": "Output CONFIRMED" }
+            ]),
+            serde_json::json!([
+                { "type": "text", "text": slow_cmd_nudge },
+                { "type": "text", "text": slow_cmd_nudge }
+            ]),
+            serde_json::json!([
+                { "type": "text", "text": slow_cmd_nudge },
+                { "type": "text", "text": silence_nudge }
+            ]),
+        ] {
+            let mut bad_req4 = req4.clone();
+            bad_req4["messages"][8]["content"] = bad_blocks;
+            assert_eq!(
+                anchor3.check_continuation(
+                    &bad_req4,
+                    Some("api.anthropic.com"),
+                    Some("/v1/messages?beta=true"),
+                    false,
+                ),
+                Err("assistant_turn_mismatch"),
+                "Invalid 2-block system item MUST fail closed"
+            );
+        }
 
         Ok(())
     }

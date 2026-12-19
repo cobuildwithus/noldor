@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.35] - 2026-12-19
+
+- Support Claude Code `2.1.352+` 2-block prompt-cached trailing `role: "system"` updates (`blocks[0]` = cached persistent silence/cwd/edited-file/MCP updates, `blocks[1]` = uncached ephemeral slow-command reminder) in both live `TurnContinuityAnchor` and offline transcript comparison, allowing ONLY `blocks[1]` to be stripped on the subsequent turn while enforcing strict verbatim persistence of `blocks[0]`.
+- Stage an isolated `PreToolUse` hook in AGY's ephemeral `<fake_home>/.gemini/config/hooks.json` when `--allow-tools` is enabled (matching Claude Code's `--disallowedTools=WebSearch,WebFetch,Monitor`) so built-in side-channel tools (`search_web`, subagents, workflows, swarms, cron schedules, browser subagent) are cleanly denied locally before they can invoke secondary non-frontier models over the attested proxy and fail long sessions with `model_not_allowed`.
+
 ## [0.4.34] - 2026-12-19
 
 - Support Claude Code `2.1.352+` ephemeral trailing `role: "system"` slow-command reminders in both live streaming `TurnContinuityAnchor` and offline receipt chain verification (accepting the new allowlisted reminder, simultaneous distinct allowlisted nudges, and Claude Code's removal/re-insertion of the ephemeral trailing reminder across consecutive tool-calling turns).
