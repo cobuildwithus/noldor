@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.36] - 2026-12-20
+
+- Support Claude Code `2.1.352+` midnight UTC `date_change` system notifications (`"The date has changed. Today's date is now YYYY-MM-DD."` with strict Gregorian calendar date validation) in both standalone and 2-block prompt-cached `[date_change, slow_command_nudge]` trailing `role: "system"` updates so long Opus sessions crossing `00:00:00Z` never fail with `assistant_turn_mismatch`.
+
 ## [0.4.35] - 2026-12-19
 
 - Support Claude Code `2.1.352+` 2-block prompt-cached trailing `role: "system"` updates (`blocks[0]` = cached persistent silence/cwd/edited-file/MCP updates, `blocks[1]` = uncached ephemeral slow-command reminder) in both live `TurnContinuityAnchor` and offline transcript comparison, allowing ONLY `blocks[1]` to be stripped on the subsequent turn while enforcing strict verbatim persistence of `blocks[0]`.
